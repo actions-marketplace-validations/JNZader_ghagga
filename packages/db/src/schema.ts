@@ -35,6 +35,8 @@ export interface RepoSettings {
   enableTrivy: boolean;
   enableCpd: boolean;
   enableMemory: boolean;
+  /** Enables the isolated PR explanation route. Omitted settings resolve to false. */
+  explanationsEnabled?: boolean;
   customRules: string[];
   ignorePatterns: string[];
   reviewLevel: 'soft' | 'normal' | 'strict';
@@ -48,6 +50,16 @@ export interface RepoSettings {
   // ── Blast-radius analysis ──
   /** Enable blast-radius analysis using dependency graph. Default: false. */
   enableBlastRadius?: boolean;
+
+  /**
+   * Lowest severity that fails the ghagga/security check run.
+   * Absent means critical.
+   */
+  securityCheckThreshold?: 'critical' | 'high' | 'medium' | 'low';
+
+  // ── Nightly health digest ──
+  /** Opt in to the nightly digest issue (03:00 UTC). Absent = off. */
+  digestsEnabled?: boolean;
 }
 
 export const DEFAULT_REPO_SETTINGS: RepoSettings = {
@@ -56,7 +68,7 @@ export const DEFAULT_REPO_SETTINGS: RepoSettings = {
   enableCpd: true,
   enableMemory: true,
   customRules: [],
-  ignorePatterns: ['*.md', '*.txt', '.gitignore', 'LICENSE', '*.lock'],
+  ignorePatterns: ['*.md', '*.txt', '.gitignore', 'LICENSE', '*.lock', '**/dist/**'],
   reviewLevel: 'normal',
   enabledTools: undefined,
   disabledTools: [],
@@ -66,13 +78,14 @@ export const DEFAULT_REPO_SETTINGS: RepoSettings = {
  * Shape of each entry stored in the provider_chain JSONB column.
  * Encrypted API keys are stored here (one per provider entry).
  *
- * Provider union mirrors `SaaSProvider` from `@ghagga/types`: only the v3
- * runtime targets (gateway / cli-bridge / ollama) are valid. Legacy entries
- * (anthropic/openai/google/etc.) are remapped at the runtime boundary by
- * `normalizeLegacyProvider` in `apps/server/src/queues/review.ts`.
+ * Provider union mirrors `SaaSProvider` from `@ghagga/types`: gateway,
+ * cli-bridge, ollama, and openai-compatible. Legacy entries
+ * (anthropic/openai/google/groq/etc.) are remapped at the runtime boundary by
+ * `normalizeLegacyProvider` in `apps/server/src/queues/review.ts`. A stored
+ * `groq` value stays on that remap; the CLI and Action alias is separate.
  */
 export interface DbProviderChainEntry {
-  provider: 'gateway' | 'cli-bridge' | 'ollama';
+  provider: 'gateway' | 'cli-bridge' | 'ollama' | 'openai-compatible';
   model: string;
   encryptedApiKey: string | null;
   /** OpenCode model in `provider/model` format. Only meaningful when provider === 'cli-bridge'. */
@@ -80,6 +93,12 @@ export interface DbProviderChainEntry {
 
   /** Gateway base URL. Only meaningful when provider === 'gateway'. */
   gatewayUrl?: string;
+
+  /**
+   * OpenAI-compatible API root. Only meaningful when provider === 'openai-compatible'.
+   * Stored in the schemaless `provider_chain` jsonb column — no migration.
+   */
+  baseUrl?: string;
 
   /**
    * Bridge-side provider id to route to (e.g. 'codex-cli'). Forwarded to the
@@ -158,11 +177,20 @@ export const reviews = pgTable(
       .references(() => repositories.id, { onDelete: 'cascade' })
       .notNull(),
     prNumber: integer('pr_number').notNull(),
-    status: varchar('status', { length: 30 }).notNull(), // PASSED | FAILED | NEEDS_HUMAN_REVIEW | SKIPPED
+    status: varchar('status', { length: 30 }).notNull(), // PASSED | FAILED | NEEDS_HUMAN_REVIEW | SKIPPED | PARTIAL | INCONCLUSIVE
     mode: varchar('mode', { length: 20 }).notNull(),
     summary: text('summary'),
     findings: jsonb('findings').$type<unknown[]>(),
     tokensUsed: integer('tokens_used').default(0),
+    /**
+     * Measured input/output token split (graph-context-retrieval T5.3).
+     * Nullable, no backfill — NULL means the review's provider reported no
+     * split (gateway protocol, usage-less CLI adapters, pre-feature rows).
+     * `tokens_used` stays the authoritative total; for any row where the
+     * split is present, tokens_used = input_tokens + output_tokens.
+     */
+    inputTokens: integer('input_tokens'),
+    outputTokens: integer('output_tokens'),
     executionTimeMs: integer('execution_time_ms'),
     metadata: jsonb('metadata'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -330,5 +358,167 @@ export const githubUserMappings = pgTable(
   (t) => [
     index('idx_user_mappings_github_user').on(t.githubUserId),
     unique('uq_user_installation').on(t.githubUserId, t.installationId),
+  ],
+);
+
+// ─── Explanation Invocations ─────────────────────────────────────
+
+export const EXPLANATION_EXECUTION_STATUSES = [
+  'PENDING',
+  'DISPATCH_RESERVED',
+  'ANSWERED',
+  'INVALID',
+  'UNAUTHORIZED',
+  'DISABLED',
+  'STALE',
+  'AI_UNAVAILABLE',
+  'AMBIGUOUS',
+] as const;
+export type ExplanationExecutionStatus = (typeof EXPLANATION_EXECUTION_STATUSES)[number];
+
+export const EXPLANATION_PUBLICATION_STATUSES = [
+  'NOT_STARTED',
+  'CREATE_STARTED',
+  'PATCH_STARTED',
+  'PUBLISHED',
+  'STALE',
+  'AMBIGUOUS',
+] as const;
+export type ExplanationPublicationStatus = (typeof EXPLANATION_PUBLICATION_STATUSES)[number];
+
+/**
+ * Durable, identity-bound explanation work. Identity fields are opaque strings
+ * because forge and installation identifiers are not database-local foreign keys.
+ * Lifecycle transitions are intentionally deferred to later work units.
+ */
+export const explanationInvocations = pgTable(
+  'explanation_invocations',
+  {
+    id: serial('id').primaryKey(),
+    invocationKey: varchar('invocation_key', { length: 64 }).notNull(),
+    forgeInstance: text('forge_instance').notNull(),
+    installationId: text('installation_id').notNull(),
+    actorId: text('actor_id').notNull(),
+    repositoryId: text('repository_id').notNull(),
+    pullRequestNumber: integer('pull_request_number').notNull(),
+    requestedHeadSha: text('requested_head_sha').notNull(),
+    sourceCommentId: text('source_comment_id').notNull(),
+    questionHash: varchar('question_hash', { length: 64 }).notNull(),
+    question: text('question').notNull(),
+
+    executionStatus: varchar('execution_status', { length: 32 })
+      .default('PENDING')
+      .notNull()
+      .$type<ExplanationExecutionStatus>(),
+    executionFence: text('execution_fence'),
+    dispatchReservedAt: timestamp('dispatch_reserved_at'),
+    dispatchLeaseExpiresAt: timestamp('dispatch_lease_expires_at'),
+    outcomeStatus: varchar('outcome_status', { length: 32 }).$type<ExplanationExecutionStatus>(),
+    outcomeAnswer: text('outcome_answer'),
+    outcomePayload: jsonb('outcome_payload'),
+    outcomeCompletedAt: timestamp('outcome_completed_at'),
+
+    progressStatus: varchar('progress_status', { length: 32 }),
+    progressVersion: integer('progress_version').default(0).notNull(),
+    progressPublicationStatus: varchar('progress_publication_status', { length: 32 })
+      .default('NOT_STARTED')
+      .notNull()
+      .$type<ExplanationPublicationStatus>(),
+    progressPublicationCreateStartedAt: timestamp('progress_publication_create_started_at'),
+    progressCommentId: bigint('progress_comment_id', { mode: 'number' }),
+    progressExpectedBotAuthorId: bigint('progress_expected_bot_author_id', { mode: 'number' }),
+    progressPublicationFence: text('progress_publication_fence'),
+    progressPublicationVersion: integer('progress_publication_version').default(0).notNull(),
+
+    answerPublicationStatus: varchar('answer_publication_status', { length: 32 })
+      .default('NOT_STARTED')
+      .notNull()
+      .$type<ExplanationPublicationStatus>(),
+    answerPublicationCreateStartedAt: timestamp('answer_publication_create_started_at'),
+    answerCommentId: bigint('answer_comment_id', { mode: 'number' }),
+    answerExpectedBotAuthorId: bigint('answer_expected_bot_author_id', { mode: 'number' }),
+    answerPublicationFence: text('answer_publication_fence'),
+    answerPublicationVersion: integer('answer_publication_version').default(0).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [
+    unique('uq_explanation_invocations_key').on(t.invocationKey),
+    uniqueIndex('uq_explanation_invocations_full_identity').on(
+      t.forgeInstance,
+      t.installationId,
+      t.actorId,
+      t.repositoryId,
+      t.pullRequestNumber,
+      t.requestedHeadSha,
+      t.sourceCommentId,
+      t.questionHash,
+    ),
+    check(
+      'chk_explanation_invocations_execution_status',
+      sql`${t.executionStatus} IN (${sql.raw(
+        EXPLANATION_EXECUTION_STATUSES.map((value) => `'${value}'`).join(', '),
+      )})`,
+    ),
+    check(
+      'chk_explanation_invocations_progress_publication_status',
+      sql`${t.progressPublicationStatus} IN (${sql.raw(
+        EXPLANATION_PUBLICATION_STATUSES.map((value) => `'${value}'`).join(', '),
+      )})`,
+    ),
+    check(
+      'chk_explanation_invocations_answer_publication_status',
+      sql`${t.answerPublicationStatus} IN (${sql.raw(
+        EXPLANATION_PUBLICATION_STATUSES.map((value) => `'${value}'`).join(', '),
+      )})`,
+    ),
+  ],
+);
+
+// ─── Digests (Nightly Health Digest) ────────────────────────────
+// Net-new, additive table (nightly-health-digest D1): ONE row per digest run,
+// append-only history. The `score` snapshot makes this table the server-side
+// health trend source. The partial-unique index (one OPEN digest issue per
+// repository) mirrors the `issue_drafts` one-open-draft precedent — it is the
+// double-schedule blast wall: a second open row is rejected at the DB boundary.
+
+/** Digest run outcomes: published to the digest issue, skipped, or failed. */
+export const DIGEST_STATUSES = ['POSTED', 'SKIPPED', 'FAILED'] as const;
+export type DigestStatus = (typeof DIGEST_STATUSES)[number];
+
+export const digests = pgTable(
+  'digests',
+  {
+    id: serial('id').primaryKey(),
+    repositoryId: integer('repository_id')
+      .references(() => repositories.id, { onDelete: 'cascade' })
+      .notNull(),
+    /** When the nightly run fired (also the watermark anchor for POSTED runs). */
+    runAt: timestamp('run_at').defaultNow().notNull(),
+    status: varchar('status', { length: 20 }).notNull(), // POSTED | SKIPPED | FAILED
+    /** Digest issue number — set when this run published (POSTED). Nullable. */
+    issueNumber: integer('issue_number'),
+    /** TRUE only on the run whose digest issue is THE open one for the repo. */
+    issueOpen: boolean('issue_open').default(false).notNull(),
+    /** Reviews.createdAt cutoff consumed by this run (unchanged on SKIPPED/FAILED). */
+    watermark: timestamp('watermark'),
+    findingsCount: integer('findings_count').default(0).notNull(),
+    /** Health-score snapshot (0-100) — the server-side trend source. Nullable. */
+    score: integer('score'),
+    /** Failure or skip reason text (FAILED/SKIPPED), NULL on clean POSTED. */
+    error: text('error'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('idx_digests_repository').on(t.repositoryId),
+    // At most ONE open digest row per repository (the issue the digest updates
+    // in place). Rotating (issue closed/404) flips this row false and inserts
+    // the successor in ONE transaction, so the invariant never breaks.
+    uniqueIndex('uq_digests_open_issue').on(t.repositoryId).where(sql`${t.issueOpen} = true`),
+    // DB-level CHECK mirroring the exported const union (issue_drafts precedent).
+    check(
+      'chk_digests_status',
+      sql`${t.status} IN (${sql.raw(DIGEST_STATUSES.map((value) => `'${value}'`).join(', '))})`,
+    ),
   ],
 );

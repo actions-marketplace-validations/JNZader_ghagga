@@ -1,6 +1,14 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Card, CardHeader } from '@/components/Card';
+import {
+  ExplainTour,
+  ExplainTourBanner,
+  ExplainTourReplayButton,
+} from '@/components/explain-tour/ExplainTour';
+import { buildExplainTourSteps } from '@/components/explain-tour/steps';
+import { useExplainTour } from '@/components/explain-tour/useExplainTour';
+import { PrExplanationsSection } from '@/components/settings/PrExplanationsSection';
 import { ProviderChainEditor } from '@/components/settings/ProviderChainEditor';
 import type { ProviderEntryState } from '@/components/settings/ProviderEntry';
 import { KNOWN_MODELS } from '@/components/settings/provider-fields/shared';
@@ -68,6 +76,16 @@ export function Settings() {
 
   // ── Global vs custom toggle ─────────────────────────────────
   const [useGlobalSettings, setUseGlobalSettings] = useState(true);
+  const explanationsVisible = Boolean(selectedRepo) && !isLoading && !isError && !!settings;
+  const explainTour = useExplainTour(explanationsVisible);
+  const explainTourSteps = useMemo(
+    () =>
+      buildExplainTourSteps({
+        scope: 'repository',
+        editable: !useGlobalSettings,
+      }),
+    [useGlobalSettings],
+  );
 
   // ── Static analysis toggles (legacy) ─────────────────────────
   const [enableSemgrep, setEnableSemgrep] = useState(true);
@@ -90,6 +108,9 @@ export function Settings() {
 
   // ── Blast Radius toggle ──────────────────────────────────────
   const [enableBlastRadius, setEnableBlastRadius] = useState(false);
+
+  // ── PR explanation opt-in ────────────────────────────────────
+  const [explanationsEnabled, setExplanationsEnabled] = useState(false);
 
   // ── Other settings ──────────────────────────────────────────
   const [customRules, setCustomRules] = useState('');
@@ -121,6 +142,7 @@ export function Settings() {
     setProviderChain([]);
     setReviewMode('simple');
     setEnableBlastRadius(false);
+    setExplanationsEnabled(false);
     setCustomRules('');
     setIgnorePatterns('');
   }, [selectedRepo]);
@@ -134,6 +156,7 @@ export function Settings() {
       setEnableCpd(settings.enableCpd);
       setEnableMemory(settings.enableMemory);
       setEnableBlastRadius(settings.enableBlastRadius ?? false);
+      setExplanationsEnabled(settings.explanationsEnabled ?? false);
       setAiReviewEnabled(settings.aiReviewEnabled);
       setReviewMode(settings.reviewMode);
       setCustomRules(settings.customRules);
@@ -160,6 +183,7 @@ export function Settings() {
             entry.provider === 'gateway',
           cliModel: entry.cliModel,
           gatewayUrl: entry.gatewayUrl,
+          baseUrl: entry.baseUrl,
         })),
       );
 
@@ -192,6 +216,7 @@ export function Settings() {
             entry.provider === 'gateway',
           cliModel: entry.cliModel,
           gatewayUrl: entry.gatewayUrl,
+          baseUrl: entry.baseUrl,
         })),
       );
       if (settings.globalSettings) {
@@ -202,6 +227,7 @@ export function Settings() {
         setEnableCpd(settings.globalSettings.enableCpd);
         setEnableMemory(settings.globalSettings.enableMemory);
         setEnableBlastRadius(settings.globalSettings.enableBlastRadius ?? false);
+        setExplanationsEnabled(settings.globalSettings.explanationsEnabled ?? false);
         setCustomRules(settings.globalSettings.customRules);
         setIgnorePatterns(settings.globalSettings.ignorePatterns.join('\n'));
       }
@@ -233,6 +259,9 @@ export function Settings() {
         ...(entry.provider === 'gateway' && entry.gatewayUrl
           ? { gatewayUrl: entry.gatewayUrl }
           : {}),
+        ...(entry.provider === 'openai-compatible' && entry.baseUrl?.trim()
+          ? { baseUrl: entry.baseUrl.trim() }
+          : {}),
       }));
 
       await updateSettings.mutateAsync({
@@ -246,6 +275,7 @@ export function Settings() {
         enableCpd,
         enableMemory,
         enableBlastRadius,
+        explanationsEnabled,
         disabledTools,
         customRules,
         ignorePatterns: ignorePatterns
@@ -281,7 +311,7 @@ export function Settings() {
   return (
     <div>
       {/* Header */}
-      <div className="mb-6 flex items-center justify-between">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-text-primary">Repository Settings</h1>
           <p className="mt-1 text-text-secondary">
@@ -289,19 +319,34 @@ export function Settings() {
           </p>
         </div>
 
-        <select
-          value={selectedRepo}
-          onChange={(e) => setSelectedRepo(e.target.value)}
-          className="select-field w-64"
-        >
-          <option value="">Select a repository</option>
-          {repos?.map((repo) => (
-            <option key={repo.id} value={repo.fullName}>
-              {repo.fullName}
-            </option>
-          ))}
-        </select>
+        <div className="flex flex-wrap items-center gap-3">
+          <ExplainTourReplayButton visible={explanationsVisible} onReplay={explainTour.replay} />
+          <select
+            value={selectedRepo}
+            onChange={(e) => setSelectedRepo(e.target.value)}
+            className="select-field w-64"
+          >
+            <option value="">Select a repository</option>
+            {repos?.map((repo) => (
+              <option key={repo.id} value={repo.fullName}>
+                {repo.fullName}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
+
+      <ExplainTourBanner
+        visible={explainTour.bannerVisible}
+        tourOpen={explainTour.open}
+        onStart={explainTour.replay}
+        onDismiss={explainTour.dismissBanner}
+      />
+      <ExplainTour
+        open={explainTour.open}
+        steps={explainTourSteps}
+        onDismiss={explainTour.dismissTour}
+      />
 
       {!selectedRepo ? (
         <div className="flex flex-col items-center justify-center py-20 text-center">
@@ -481,6 +526,12 @@ export function Settings() {
                 )}
               </Card>
 
+              <PrExplanationsSection
+                mode="inherited"
+                enabled={globalSettings.explanationsEnabled ?? false}
+                description="Inherited from global settings"
+              />
+
               <Card>
                 <CardHeader title="AI Review" description="Inherited from global settings" />
                 <div className="space-y-2 text-sm text-text-secondary">
@@ -618,6 +669,13 @@ export function Settings() {
                 )}
               </Card>
 
+              <PrExplanationsSection
+                mode="edit"
+                enabled={explanationsEnabled}
+                onChange={setExplanationsEnabled}
+                description="Let maintainers ask /ghagga explain on a pull request. Answers stay separate from reviews."
+              />
+
               {/* ── AI Review ────────────────────────────────────── */}
               <Card>
                 <div className="flex items-center justify-between">
@@ -682,7 +740,8 @@ export function Settings() {
                       </div>
                       <p className="mt-1 text-xs text-text-secondary">
                         Simple: 1 LLM call &middot; Workflow: 5 specialist agents &middot;
-                        Consensus: 3 stances debate
+                        Consensus: 3 stances debate. SaaS settings persist only these three modes;
+                        fan-out is `/ghagga fan-out` on the PR.
                       </p>
                     </div>
                   </div>
@@ -816,6 +875,7 @@ export function Settings() {
           <div className="flex items-center gap-4">
             <button
               type="submit"
+              data-critical-save="true"
               disabled={updateSettings.isPending || !canSave}
               className="btn-primary"
             >

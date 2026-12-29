@@ -200,3 +200,98 @@ describe('GenerateTextFn type compliance', () => {
     expect(typeof gatewayFn).toBe('function');
   });
 });
+
+// ─── Input/Output token split (graph-context-retrieval T5.1) ────
+
+describe('createCLIBridgeGenerateFn token split', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('wires the opencode measured split and sums it into tokensUsed', async () => {
+    vi.mocked(generateViaCLI).mockReturnValue({
+      text: 'output',
+      provider: 'cli-bridge',
+      cli: 'opencode',
+      tokens: { input: 1500, output: 200 },
+    });
+
+    const fn = createCLIBridgeGenerateFn({ preferredCLI: 'opencode' });
+    const result = await fn('system', 'prompt');
+
+    expect(result.tokensUsed).toBe(1700);
+    expect(result.inputTokens).toBe(1500);
+    expect(result.outputTokens).toBe(200);
+  });
+
+  it('stays tokensUsed 0 with NO split when the adapter reports no usage', async () => {
+    vi.mocked(generateViaCLI).mockReturnValue({
+      text: 'output',
+      provider: 'cli-bridge',
+      cli: 'gemini',
+    });
+
+    const fn = createCLIBridgeGenerateFn({ preferredCLI: 'gemini' });
+    const result = await fn('system', 'prompt');
+
+    expect(result.tokensUsed).toBe(0);
+    expect(result.inputTokens).toBeUndefined();
+    expect(result.outputTokens).toBeUndefined();
+  });
+});
+
+describe('createGatewayGenerateFn token split', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('carries NO split fields when the bridge reports only tokensUsed', async () => {
+    vi.mocked(generateViaGateway).mockResolvedValue({
+      text: 'output',
+      provider: 'gateway',
+      model: 'llama-3',
+      tokensUsed: 250,
+    });
+
+    const fn = createGatewayGenerateFn({ gatewayUrl: 'https://gw.test', gatewayToken: 't' });
+    const result = await fn('system', 'prompt');
+
+    expect(result.tokensUsed).toBe(250);
+    expect(result.inputTokens).toBeUndefined();
+    expect(result.outputTokens).toBeUndefined();
+  });
+
+  it('wires the bridge-reported split through when present (D3)', async () => {
+    vi.mocked(generateViaGateway).mockResolvedValue({
+      text: 'output',
+      provider: 'gateway',
+      model: 'kimi-k2.7',
+      tokensUsed: 1700,
+      inputTokens: 1500,
+      outputTokens: 200,
+    });
+
+    const fn = createGatewayGenerateFn({ gatewayUrl: 'https://gw.test', gatewayToken: 't' });
+    const result = await fn('system', 'prompt');
+
+    expect(result.tokensUsed).toBe(1700);
+    expect(result.inputTokens).toBe(1500);
+    expect(result.outputTokens).toBe(200);
+  });
+
+  it('keeps a one-sided split one-sided (no invented zero for the missing side)', async () => {
+    vi.mocked(generateViaGateway).mockResolvedValue({
+      text: 'output',
+      provider: 'gateway',
+      model: 'kimi-k2.7',
+      tokensUsed: 1500,
+      inputTokens: 1500,
+    });
+
+    const fn = createGatewayGenerateFn({ gatewayUrl: 'https://gw.test', gatewayToken: 't' });
+    const result = await fn('system', 'prompt');
+
+    expect(result.inputTokens).toBe(1500);
+    expect(result.outputTokens).toBeUndefined();
+  });
+});

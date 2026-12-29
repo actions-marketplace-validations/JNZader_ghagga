@@ -1,12 +1,20 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.0/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!.next", "!*.min.js", "!pnpm-lock.yaml", "!packages/db/drizzle/meta"]
+    "includes": [
+      "**",
+      "!.next",
+      "!*.min.js",
+      "!pnpm-lock.yaml",
+      "!packages/db/drizzle/meta",
+      "!**/*.md",
+      "!.ghagga"
+    ]
   },
   "formatter": {
     "enabled": true,
@@ -156,7 +164,9 @@
                       "updateComment",
                       "addCommentReaction",
                       "fetchGraphFromBranch",
-                      "fetchGraphMetadata"
+                      "fetchGraphMetadata",
+                      "fetchFileContents",
+                      "searchCode"
                     ]
                   },
                   "./github/client.js": {
@@ -172,7 +182,9 @@
                       "updateComment",
                       "addCommentReaction",
                       "fetchGraphFromBranch",
-                      "fetchGraphMetadata"
+                      "fetchGraphMetadata",
+                      "fetchFileContents",
+                      "searchCode"
                     ]
                   },
                   "../github/client.js": {
@@ -188,7 +200,9 @@
                       "updateComment",
                       "addCommentReaction",
                       "fetchGraphFromBranch",
-                      "fetchGraphMetadata"
+                      "fetchGraphMetadata",
+                      "fetchFileContents",
+                      "searchCode"
                     ]
                   },
                   "../../github/client.js": {
@@ -204,7 +218,9 @@
                       "updateComment",
                       "addCommentReaction",
                       "fetchGraphFromBranch",
-                      "fetchGraphMetadata"
+                      "fetchGraphMetadata",
+                      "fetchFileContents",
+                      "searchCode"
                     ]
                   }
                 }

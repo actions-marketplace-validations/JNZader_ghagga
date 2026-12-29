@@ -77,6 +77,9 @@ vi.mock('ghagga-core', async (importOriginal) => {
     reviewPipeline: (...args: unknown[]) => mockReviewPipeline(...args),
     formatReviewComment: (...args: unknown[]) => mockFormatReviewComment(...args),
     REVIEW_COMMENT_MARKER: '<!-- ghagga-review -->',
+    findingsFixedSince: actual.findingsFixedSince,
+    selectInlineFindings: actual.selectInlineFindings,
+    buildInlineCommentBody: actual.buildInlineCommentBody,
     validateProviderChain: actual.validateProviderChain,
     fetchGatewayModels: (...args: unknown[]) => mockFetchGatewayModels(...args),
     fetchGatewayProviders: (...args: unknown[]) => mockFetchGatewayProviders(...args),
@@ -94,6 +97,7 @@ const mockGetEffectiveRepoSettings = vi.fn();
 vi.mock('ghagga-db', () => ({
   decrypt: (v: string) => mockDecrypt(v),
   saveReview: (...args: unknown[]) => mockSaveReview(...args),
+  getLatestReviewFindings: vi.fn().mockResolvedValue(null),
   createDatabaseFromEnv: () => mockCreateDatabaseFromEnv(),
   getRepositoryById: (...args: unknown[]) => mockGetRepositoryById(...args),
   getEffectiveRepoSettings: (...args: unknown[]) => mockGetEffectiveRepoSettings(...args),
@@ -159,6 +163,7 @@ vi.mock('../memory/postgres.js', () => ({
 
 import {
   createReviewWorker,
+  normalizeLegacyProvider,
   type ReviewJobData,
   revalidateGatewayChain,
   validateChainAgainstBridge,
@@ -761,6 +766,17 @@ describe('processReview – encrypted credentials re-fetched from DB, not the jo
 
 // ─── SSRF re-validation at execution time (DNS-rebinding TOCTOU) ──
 
+describe('normalizeLegacyProvider', () => {
+  it('keeps openai-compatible and still remaps a stored groq value to gateway', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(normalizeLegacyProvider('openai-compatible')).toBe('openai-compatible');
+    expect(normalizeLegacyProvider('gateway')).toBe('gateway');
+    expect(normalizeLegacyProvider('groq')).toBe('gateway');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('groq'));
+    warn.mockRestore();
+  });
+});
+
 describe('revalidateGatewayChain', () => {
   const log = { warn: vi.fn() };
 
@@ -795,6 +811,29 @@ describe('revalidateGatewayChain', () => {
     for (const p of payloads) {
       expect(p).not.toContain('secret-internal-path');
       expect(p).not.toContain('10.0.0.7');
+    }
+  });
+
+  it('drops an openai-compatible entry whose baseUrl is a loopback address and does not echo it', async () => {
+    const secretKey = 'sk-live-should-not-leak';
+    const chain = [
+      {
+        provider: 'openai-compatible',
+        baseUrl: 'http://127.0.0.1:1234/v1',
+        model: 'local',
+        apiKey: secretKey,
+      },
+      { provider: 'openai-compatible', baseUrl: 'https://8.8.8.8/v1', model: 'vendor/model' },
+    ];
+
+    const result = await revalidateGatewayChain(chain, log);
+
+    expect(result).toHaveLength(1);
+    expect(result[0]?.baseUrl).toBe('https://8.8.8.8/v1');
+    const payloads = log.warn.mock.calls.map((c) => JSON.stringify(c));
+    for (const payload of payloads) {
+      expect(payload).not.toContain('127.0.0.1');
+      expect(payload).not.toContain(secretKey);
     }
   });
 

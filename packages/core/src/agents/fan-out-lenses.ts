@@ -12,22 +12,39 @@
  *   - error-handling  — null safety, edge cases, exceptions
  *   - typing          — type safety, generics, strict mode
  *   - accessibility   — a11y attributes, ARIA, keyboard navigation
+ *
+ * When the generic `security` lens is requested, fan-out keeps it and
+ * also runs typed vulnerability lenses that match the diff and stack.
+ * The `llm` lens (`security-llm`) is conditional: it runs only when the
+ * change touches LLM, RAG, MCP, or related AI code.
  */
 
 import type { GenerateTextFn } from '../providers/generate-fn.js';
+import {
+  attachVulnerabilityType,
+  mapFindingToVulnerabilityType,
+} from '../security/map-static-vulnerability.js';
+import { expandSecurityLensNames } from '../security/select-vulnerability-lenses.js';
+import { SECURITY_VULNERABILITY_LENSES } from '../security/vulnerability-lenses.js';
+import { vulnerabilityTypeFromLensName } from '../security/vulnerability-types.js';
 import type {
   FindingSeverity,
   LLMProvider,
   ProgressCallback,
+  ReviewFinding,
   ReviewLevel,
   ReviewResult,
   ReviewStatus,
 } from '../types.js';
+import { FINDING_LEDGER_STATUS } from '../types.js';
 import { runWithConcurrency } from '../utils/concurrency.js';
 import {
+  buildGraphNeighborhoodSection,
   buildMemoryContext,
   buildReviewLevelInstruction,
   COMPACT_CALIBRATION,
+  DISALLOWED_SECURITY_EXCUSES,
+  OUTPUT_STYLE_CALIBRATION,
   REVIEW_CALIBRATION,
   STATIC_ANALYSIS_UNTRUSTED_LABEL,
   UNTRUSTED_CONTENT_POLICY,
@@ -92,9 +109,22 @@ FINDINGS:
   LINE: [line number or "N/A"]
   MESSAGE: [clear description of the security issue]
   SUGGESTION: [specific security fix]
+  REACHABILITY: [external|internal|unreachable]
+  EXPLOITABILITY: [trivial|moderate|difficult|theoretical]
+  SOURCE: [file:line]
+  PATH: [file:line]
+  MISSING_GUARD: [file:line]
+  SINK: [file:line]
+
+REACHABILITY: external = an untrusted caller can reach the issue across a trust boundary; internal = only an already-authenticated principal inside the boundary can reach it; unreachable = no plausible caller.
+EXPLOITABILITY: trivial = no special conditions; moderate = a common precondition; difficult = rare conditions or a bug chain; theoretical = no practical path.
+SOURCE, PATH, MISSING_GUARD, and SINK are required on every security finding. Each value is a file path, a colon, and a line number (for example src/handler.ts:40). SOURCE is where untrusted data enters, PATH is a hop it travels, MISSING_GUARD is the check that should exist, SINK is where the data becomes dangerous.
+Always include the two axes and all four trace lines on every security finding.
 
 FAILED if: Any critical or high security issues. PASSED otherwise.
-Report ONLY security findings you are 90%+ confident about.`,
+Report ONLY security findings you are 90%+ confident about.
+
+${DISALLOWED_SECURITY_EXCUSES}`,
 };
 
 export const LENS_PERFORMANCE: ReviewLens = {
@@ -241,15 +271,18 @@ export function registerLens(lens: ReviewLens): void {
   lensMap.set(lens.name, lens);
 }
 
+/** Built-in lenses including typed security lenses. */
+const BUILTIN_LENSES: ReviewLens[] = [...DEFAULT_LENSES, ...SECURITY_VULNERABILITY_LENSES];
+
 /** Get a lens by name. Falls back to built-in lenses. */
 export function getLens(name: string): ReviewLens | undefined {
-  return lensMap.get(name) ?? DEFAULT_LENSES.find((l) => l.name === name);
+  return lensMap.get(name) ?? BUILTIN_LENSES.find((l) => l.name === name);
 }
 
 /** Get all registered + built-in lenses (registered take precedence). */
 export function getAllLenses(): ReviewLens[] {
   const merged = new Map<string, ReviewLens>();
-  for (const lens of DEFAULT_LENSES) merged.set(lens.name, lens);
+  for (const lens of BUILTIN_LENSES) merged.set(lens.name, lens);
   for (const [name, lens] of lensMap) merged.set(name, lens);
   return Array.from(merged.values());
 }
@@ -425,13 +458,136 @@ export interface FanOutReviewInput {
 
   /**
    * Backend-agnostic generation functions for lenses (round-robin).
-   * When provided, each lens uses generateFns[index % generateFns.length].
+   * When provided, each lens uses generateFns[index % generateFns.length],
+   * unless pinLensesToFirst is true (every lens uses generateFns[0]).
    * When omitted, pipeline creates them from provider/model/apiKey.
    */
   generateFns?: GenerateTextFn[];
 
+  /**
+   * When true, every resolved lens uses generateFns[0] instead of round-robin.
+   * Default undefined/false keeps current round-robin assignment.
+   * Fails closed if generateFns is missing or empty.
+   */
+  pinLensesToFirst?: boolean;
+
+  /**
+   * Opt-in count of unlensed whole-diff contrarian voices.
+   * When set, must be an integer >= 1, requires pinLensesToFirst === true,
+   * and generateFns.length >= 1 + N. Contrarian i uses generateFns[1 + i].
+   */
+  contrarianCount?: number;
+
+  /**
+   * Opt-in batched 2-of-K refuters over the closed critical ledger.
+   * When set, must be an integer >= 2, requires pinLensesToFirst === true,
+   * and generateFns.length >= 1 + (contrarianCount or 0) + refuterCount.
+   * Refuter i uses generateFns[1 + (contrarianCount or 0) + i].
+   */
+  refuterCount?: number;
+
   /** Optional SOLID/boundary checklist context for structured review. */
   checklistContext?: string;
+
+  /**
+   * Stack-scoped dismissed security patterns. Injected into the
+   * pre-publication refuter so it can drop known false positives
+   * unless the candidate shows distinct exploitability evidence.
+   */
+  negativePatternsPrompt?: string;
+
+  /**
+   * Formatted (unfenced) graph-neighborhood text (graph-context-retrieval).
+   * Every lens receives the SAME shared capped string — ''/absent → no
+   * section, prompts byte-identical to baseline.
+   */
+  graphNeighborhoodContext?: string;
+
+  /**
+   * Append the OUTPUT_STYLE_CALIBRATION appendix (review-output-compression)
+   * to every LENS system. Default undefined/true = ON; explicit false =
+   * prompts byte-identical to the pre-change baseline. Contrarian and
+   * refuter systems NEVER receive the appendix in either state.
+   */
+  compressOutput?: boolean;
+}
+
+/** Unlensed whole-diff voice. Not a specialty lens and not SIMPLE_REVIEW_SYSTEM. */
+const CONTRARIAN_SYSTEM = `You are an unlensed whole-diff code reviewer. You have no specialty lens.
+
+Report only real defects you are confident about. Do not invent issues.
+
+Format your response EXACTLY as:
+
+STATUS: [PASSED or FAILED]
+SUMMARY: [1-2 sentence assessment]
+FINDINGS:
+- SEVERITY: [critical|high|medium|low|info]
+  CATEGORY: contrarian
+  FILE: [file path]
+  LINE: [line number or "N/A"]
+  MESSAGE: [clear description of the defect]
+  SUGGESTION: [specific fix]
+
+FAILED if: Any critical or high issues. PASSED otherwise.`;
+
+/** Batched closed-list refuter. Not a lens and not SIMPLE_REVIEW_SYSTEM. */
+const REFUTER_SYSTEM = `You are a batched finding refuter. You are not a review lens.
+
+You receive a closed candidate list of critical and high findings. Do not add findings. Do not invent ids.
+For each candidate id, emit exactly one verdict: stands or refute.
+A missing or malformed verdict is treated as stands.
+Refute only for one of these reasons: duplicate, mitigated, speculative, test-only, dead code, unreachable.
+A refute without one of those reasons is treated as stands.
+
+Format each verdict on its own line as:
+<id>: stands
+<id>: refute duplicate
+<id>: refute mitigated
+<id>: refute speculative
+<id>: refute test-only
+<id>: refute dead code
+<id>: refute unreachable`;
+
+/**
+ * Parse per-id refuter verdicts from model text.
+ * Only explicit `refute` or `stands` lines count. Unknown ids are kept in the
+ * map for the caller to ignore. Missing candidate ids have no map entry.
+ */
+export const REFUTE_REASONS = [
+  'duplicate',
+  'mitigated',
+  'speculative',
+  'test-only',
+  'dead code',
+  'unreachable',
+] as const;
+export type RefuteReason = (typeof REFUTE_REASONS)[number];
+
+export function parseRefuterVerdicts(text: string): Map<string, 'refute' | 'stands'> {
+  const verdicts = new Map<string, 'refute' | 'stands'>();
+  const pattern = /^\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*:\s*(refute|stands)\b/gim;
+  for (const match of text.matchAll(pattern)) {
+    const id = match[1];
+    const verdict = match[2]?.toLowerCase();
+    if (!id || (verdict !== 'refute' && verdict !== 'stands')) continue;
+    verdicts.set(id, verdict);
+  }
+  return verdicts;
+}
+
+/** Checklist reason attached to an explicit `refute <reason>` line. A bare `refute` has no entry. */
+export function parseRefuterReasons(text: string): Map<string, RefuteReason> {
+  const reasons = new Map<string, RefuteReason>();
+  const pattern =
+    /^\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*:\s*refute\s+(duplicate|mitigated|speculative|test-only|dead code|unreachable)\b/gim;
+  for (const match of text.matchAll(pattern)) {
+    const id = match[1];
+    const reason = match[2]?.toLowerCase() as RefuteReason | undefined;
+    if (!id || !reason || !(REFUTE_REASONS as readonly string[]).includes(reason)) continue;
+    reasons.set(id, reason);
+  }
+  return reasons;
 }
 
 // ─── Merge Logic ───────────────────────────────────────────────
@@ -449,11 +605,13 @@ export function mergeFindings(
   const deduped = new Map<string, import('../types.js').ReviewFinding>();
 
   for (const finding of allFindings) {
-    // Key: file + line (or message for line-less findings)
+    // Key: file + line + vulnerability class (or message for line-less findings).
+    // Distinct classes on the same line must both survive the merge.
+    const vuln = finding.vulnerabilityType ?? '';
     const key =
       finding.line != null
-        ? `${finding.file}:${finding.line}`
-        : `${finding.file}::${finding.message}`;
+        ? `${finding.file}:${finding.line}:${vuln}`
+        : `${finding.file}::${finding.message}::${vuln}`;
 
     const existing = deduped.get(key);
     if (!existing) {
@@ -473,6 +631,31 @@ export function mergeFindings(
     const sevDiff = (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0);
     if (sevDiff !== 0) return sevDiff;
     return a.file.localeCompare(b.file);
+  });
+}
+
+/**
+ * Stamp a first-class per-finding ledger onto fan-out results.
+ * Does not mutate inputs; returns new objects.
+ */
+export function stampFindingLedger(findings: ReviewFinding[]): ReviewFinding[] {
+  const counters = new Map<string, number>();
+
+  return findings.map((finding) => {
+    const lens = finding.category || 'unknown';
+    const next = (counters.get(lens) ?? 0) + 1;
+    counters.set(lens, next);
+    const location =
+      typeof finding.line === 'number' ? `${finding.file}:${finding.line}` : finding.file;
+
+    return {
+      ...finding,
+      id: `${lens}-${String(next).padStart(3, '0')}`,
+      lens,
+      location,
+      ledgerStatus: FINDING_LEDGER_STATUS.open,
+      evidence: finding.message,
+    };
   });
 }
 
@@ -501,7 +684,8 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
     : '';
 
   // ── Resolve lenses ──────────────────────────────────────────
-  const lensNames = input.lenses ?? DEFAULT_LENSES.slice(0, 3).map((l) => l.name);
+  const requestedLensNames = input.lenses ?? DEFAULT_LENSES.slice(0, 3).map((l) => l.name);
+  const lensNames = expandSecurityLensNames(requestedLensNames, { diff, stackHints });
   const resolvedLenses: ReviewLens[] = [];
   for (const name of lensNames) {
     const lens = getLens(name);
@@ -522,6 +706,46 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
   // ── Resolve GenerateTextFn array ────────────────────────────
   const resolvedGenerateFns: GenerateTextFn[] = input.generateFns ?? [];
 
+  if (input.pinLensesToFirst === true && resolvedGenerateFns.length === 0) {
+    throw new Error('pinLensesToFirst requires a non-empty generateFns array');
+  }
+
+  const contrarianCount = input.contrarianCount;
+  if (contrarianCount !== undefined) {
+    if (!Number.isInteger(contrarianCount) || contrarianCount < 1) {
+      throw new Error(`contrarianCount must be an integer >= 1, received: ${contrarianCount}`);
+    }
+    if (input.pinLensesToFirst !== true) {
+      throw new Error('contrarianCount requires pinLensesToFirst === true');
+    }
+    if (resolvedGenerateFns.length < 1 + contrarianCount) {
+      throw new Error(
+        `contrarianCount ${contrarianCount} requires generateFns.length >= ${1 + contrarianCount}`,
+      );
+    }
+  }
+
+  const refuterCount = input.refuterCount;
+  if (refuterCount !== undefined) {
+    if (!Number.isInteger(refuterCount) || refuterCount < 2) {
+      throw new Error(`refuterCount must be an integer >= 2, received: ${refuterCount}`);
+    }
+    if (input.pinLensesToFirst !== true) {
+      throw new Error('refuterCount requires pinLensesToFirst === true');
+    }
+    const contrarianN =
+      typeof contrarianCount === 'number' &&
+      Number.isInteger(contrarianCount) &&
+      contrarianCount >= 1
+        ? contrarianCount
+        : 0;
+    if (resolvedGenerateFns.length < 1 + contrarianN + refuterCount) {
+      throw new Error(
+        `refuterCount ${refuterCount} requires generateFns.length >= ${1 + contrarianN + refuterCount}`,
+      );
+    }
+  }
+
   const concurrency = input.concurrency ?? 3;
   const delayMs = input.delayMs ?? 0;
 
@@ -539,10 +763,12 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
   // ── Step 1: Run lenses with bounded concurrency ─────────────
   const lensTasks = resolvedLenses.map((lens, index) => {
     return async () => {
-      // Round-robin generateFn assignment (fall back to first if provided)
+      // Round-robin generateFn assignment unless pinLensesToFirst pins all to [0].
       const generateFn =
         resolvedGenerateFns.length > 0
-          ? (resolvedGenerateFns[index % resolvedGenerateFns.length] as GenerateTextFn)
+          ? input.pinLensesToFirst === true
+            ? (resolvedGenerateFns[0] as GenerateTextFn)
+            : (resolvedGenerateFns[index % resolvedGenerateFns.length] as GenerateTextFn)
           : null;
 
       if (!generateFn) {
@@ -556,9 +782,18 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
         isFirst ? fencedStaticContext : '',
         isFirst ? buildMemoryContext(memoryContext) : '',
         isFirst ? stackHints : '',
+        // graph-context-retrieval: EVERY lens gets the (capped, fenced)
+        // neighborhood — situational awareness is not a first-lens privilege.
+        buildGraphNeighborhoodSection(input.graphNeighborhoodContext ?? ''),
         input.checklistContext ?? '',
         buildReviewLevelInstruction(reviewLevel),
         isFirst ? REVIEW_CALIBRATION : COMPACT_CALIBRATION,
+        // review-output-compression: LENSES get the appendix (default ON;
+        // explicit false appends '' which `.filter(Boolean)` drops).
+        // CONTRARIAN_SYSTEM and REFUTER_SYSTEM assemblies below are
+        // deliberately untouched in both flag states — their output is
+        // already maximally terse (design decision 1/6).
+        input.compressOutput !== false ? OUTPUT_STYLE_CALIBRATION : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -578,6 +813,8 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
         label: lens.label,
         text: result.text,
         tokensUsed: result.tokensUsed,
+        inputTokens: result.inputTokens,
+        outputTokens: result.outputTokens,
         providerUsed: result.provider,
         modelUsed: result.model,
       };
@@ -586,8 +823,74 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
 
   const results = await runWithConcurrency(lensTasks, { concurrency, delayMs });
 
+  type VoiceCallResult = {
+    name: string;
+    label: string;
+    text: string;
+    tokensUsed: number;
+    /** Measured split — undefined when the provider reports none. */
+    inputTokens?: number;
+    outputTokens?: number;
+    providerUsed: string;
+    modelUsed: string;
+  };
+
+  let contrarianResults: Array<
+    { status: 'fulfilled'; value: VoiceCallResult } | { status: 'rejected'; reason: unknown }
+  > = [];
+
+  if (
+    typeof contrarianCount === 'number' &&
+    Number.isInteger(contrarianCount) &&
+    contrarianCount >= 1
+  ) {
+    const contrarianTasks = Array.from({ length: contrarianCount }, (_, i) => {
+      return async (): Promise<VoiceCallResult> => {
+        const generateFn = resolvedGenerateFns[1 + i] as GenerateTextFn;
+        const system = [CONTRARIAN_SYSTEM, UNTRUSTED_CONTENT_POLICY].join('\n');
+        const result = await generateFn(system, userPrompt);
+
+        const deadReason = getDeadVoiceReason(result.text);
+        if (deadReason) {
+          throw new Error(
+            `Contrarian ${i + 1} (${result.provider}/${result.model}): ${deadReason}`,
+          );
+        }
+
+        return {
+          name: 'contrarian',
+          label: `Contrarian ${i + 1}`,
+          text: result.text,
+          tokensUsed: result.tokensUsed,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          providerUsed: result.provider,
+          modelUsed: result.model,
+        };
+      };
+    });
+
+    emit({
+      step: 'fan-out-contrarian',
+      message: `Launching ${contrarianCount} unlensed contrarian voice(s)`,
+    });
+
+    contrarianResults = await runWithConcurrency(contrarianTasks, { concurrency, delayMs });
+  }
+
   // ── Step 2: Collect findings from all lenses ────────────────
   let totalTokens = 0;
+  // review-output-compression T2.3: measured split aggregated across EVERY
+  // generate call (lenses + contrarian + refuters); set on metadata only
+  // when a voice actually reported one (workflow hasSplit semantics).
+  // R2-N01: inputReported/outputReported track each side independently —
+  // the metadata spread must expose ONLY reported sides, never a measured
+  // zero for a side no voice reported.
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let inputReported = false;
+  let outputReported = false;
+  let splitReported = false;
   const allFindings: import('../types.js').ReviewFinding[] = [];
   const modelsUsed: string[] = [];
   const lensStatuses: ReviewStatus[] = [];
@@ -599,6 +902,16 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
 
     if (result.status === 'fulfilled') {
       totalTokens += result.value.tokensUsed;
+      if (result.value.inputTokens !== undefined) {
+        inputReported = true;
+        splitReported = true;
+        totalInputTokens += result.value.inputTokens;
+      }
+      if (result.value.outputTokens !== undefined) {
+        outputReported = true;
+        splitReported = true;
+        totalOutputTokens += result.value.outputTokens;
+      }
       modelsUsed.push(
         `${result.value.name}:${result.value.providerUsed}/${result.value.modelUsed}`,
       );
@@ -606,19 +919,30 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
       // Parse the lens response for findings
       const findings = parseFindingsBlock(result.value.text);
 
-      // Tag each finding with source=ai and the lens name for traceability
+      // Tag each finding with source=ai and the lens name for traceability.
+      // Typed security lenses keep `category: 'security'` so existing
+      // consumers stay compatible, and record the finer vulnerability type.
+      const lensVulnType = vulnerabilityTypeFromLensName(lens.name);
       for (const finding of findings) {
         finding.source = 'ai';
-        // Prefix category with lens name for disambiguation
-        if (!finding.category.includes(lens.name)) {
+        if (lensVulnType) {
+          finding.category = 'security';
+          finding.vulnerabilityType = lensVulnType;
+        } else if (!finding.category.includes(lens.name)) {
           finding.category = `${lens.name}`;
+        }
+        if (finding.category === 'security' && !finding.vulnerabilityType) {
+          const inferred = mapFindingToVulnerabilityType(finding);
+          if (inferred) finding.vulnerabilityType = inferred;
+        } else if (finding.vulnerabilityType) {
+          Object.assign(finding, attachVulnerabilityType(finding));
         }
       }
 
       allFindings.push(...findings);
 
       // Track individual lens status
-      const statusMatch = /STATUS:\s*(PASSED|FAILED|NEEDS_HUMAN_REVIEW|SKIPPED)/i.exec(
+      const statusMatch = /STATUS:\s*(PASSED|FAILED|NEEDS_HUMAN_REVIEW|SKIPPED|INCONCLUSIVE)/i.exec(
         result.value.text,
       );
       const lensStatus = (statusMatch?.[1]?.toUpperCase() ?? 'NEEDS_HUMAN_REVIEW') as ReviewStatus;
@@ -639,17 +963,173 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
     }
   }
 
+  for (let i = 0; i < contrarianResults.length; i++) {
+    const result = contrarianResults[i];
+    const voiceName = `contrarian-${i + 1}`;
+    if (!result) continue;
+
+    if (result.status === 'fulfilled') {
+      totalTokens += result.value.tokensUsed;
+      if (result.value.inputTokens !== undefined) {
+        inputReported = true;
+        splitReported = true;
+        totalInputTokens += result.value.inputTokens;
+      }
+      if (result.value.outputTokens !== undefined) {
+        outputReported = true;
+        splitReported = true;
+        totalOutputTokens += result.value.outputTokens;
+      }
+      modelsUsed.push(`${voiceName}:${result.value.providerUsed}/${result.value.modelUsed}`);
+
+      const findings = parseFindingsBlock(result.value.text);
+      for (const finding of findings) {
+        finding.source = 'ai';
+        if (!finding.category.includes('contrarian')) {
+          finding.category = 'contrarian';
+        }
+      }
+      allFindings.push(...findings);
+
+      const statusMatch = /STATUS:\s*(PASSED|FAILED|NEEDS_HUMAN_REVIEW|SKIPPED|INCONCLUSIVE)/i.exec(
+        result.value.text,
+      );
+      const voiceStatus = (statusMatch?.[1]?.toUpperCase() ?? 'NEEDS_HUMAN_REVIEW') as ReviewStatus;
+      lensStatuses.push(voiceStatus);
+
+      emit({
+        step: voiceName,
+        message: `✓ ${result.value.label} — ${findings.length} finding(s), ${result.value.tokensUsed} tokens`,
+        detail: result.value.text,
+      });
+    } else {
+      const reason = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      modelsUsed.push(`${voiceName}:FAILED`);
+      emit({
+        step: voiceName,
+        message: `✗ Contrarian ${i + 1} — FAILED: ${reason}`,
+      });
+    }
+  }
+
   emit({
     step: 'fan-out-merge',
     message: `Merging ${allFindings.length} findings from ${resolvedLenses.length} lenses...`,
   });
 
-  // ── Step 3: Merge and deduplicate ───────────────────────────
-  const mergedFindings = mergeFindings(allFindings);
+  // ── Step 3: Merge and deduplicate, then stamp the ledger ───
+  let mergedFindings = stampFindingLedger(mergeFindings(allFindings));
+
+  if (typeof refuterCount === 'number' && Number.isInteger(refuterCount) && refuterCount >= 2) {
+    const candidates = mergedFindings.filter(
+      (f) => (f.severity === 'critical' || f.severity === 'high') && f.id,
+    );
+    if (candidates.length > 0) {
+      const contrarianN =
+        typeof contrarianCount === 'number' &&
+        Number.isInteger(contrarianCount) &&
+        contrarianCount >= 1
+          ? contrarianCount
+          : 0;
+      const refuterStart = 1 + contrarianN;
+      const candidateBlock = candidates
+        .map((c) =>
+          [
+            `- ID: ${c.id}`,
+            `  LENS: ${c.lens ?? c.category}`,
+            `  LOCATION: ${c.location ?? c.file}`,
+            `  SEVERITY: ${c.severity}`,
+            `  EVIDENCE: ${c.evidence ?? c.message}`,
+          ].join('\n'),
+        )
+        .join('\n');
+      const refuterUser = `${userPrompt}\n\nCANDIDATES:\n${candidateBlock}`;
+      const refuterSystem = [
+        REFUTER_SYSTEM,
+        UNTRUSTED_CONTENT_POLICY,
+        input.negativePatternsPrompt ?? '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const refuteVotes = new Map<string, number>();
+      const refuteReasons = new Map<string, RefuteReason>();
+      for (const candidate of candidates) {
+        if (candidate.id) refuteVotes.set(candidate.id, 0);
+      }
+
+      const refuterTasks = Array.from({ length: refuterCount }, (_, i) => {
+        return async () => {
+          const generateFn = resolvedGenerateFns[refuterStart + i] as GenerateTextFn;
+          const result = await generateFn(refuterSystem, refuterUser);
+          const deadReason = getDeadVoiceReason(result.text);
+          if (deadReason) {
+            throw new Error(`Refuter ${i + 1} (${result.provider}/${result.model}): ${deadReason}`);
+          }
+          return result;
+        };
+      });
+
+      emit({
+        step: 'fan-out-refuter',
+        message: `Launching ${refuterCount} batched refuter voice(s) on ${candidates.length} critical or high finding(s)`,
+      });
+
+      const refuterResults = await runWithConcurrency(refuterTasks, { concurrency, delayMs });
+      for (const result of refuterResults) {
+        if (result.status !== 'fulfilled') continue;
+        totalTokens += result.value.tokensUsed;
+        if (result.value.inputTokens !== undefined) {
+          inputReported = true;
+          splitReported = true;
+          totalInputTokens += result.value.inputTokens;
+        }
+        if (result.value.outputTokens !== undefined) {
+          outputReported = true;
+          splitReported = true;
+          totalOutputTokens += result.value.outputTokens;
+        }
+        const verdicts = parseRefuterVerdicts(result.value.text);
+        const reasons = parseRefuterReasons(result.value.text);
+        for (const candidate of candidates) {
+          if (!candidate.id) continue;
+          const reason = reasons.get(candidate.id);
+          // A bare "refute" with no checklist reason does not count. The
+          // review still publishes; a missing reason is treated as stands.
+          if (verdicts.get(candidate.id) === 'refute' && reason) {
+            refuteVotes.set(candidate.id, (refuteVotes.get(candidate.id) ?? 0) + 1);
+            if (!refuteReasons.has(candidate.id)) {
+              refuteReasons.set(candidate.id, reason);
+            }
+          }
+        }
+      }
+
+      mergedFindings = mergedFindings.map((finding) => {
+        if ((finding.severity !== 'critical' && finding.severity !== 'high') || !finding.id) {
+          return finding;
+        }
+        const votes = refuteVotes.get(finding.id) ?? 0;
+        if (votes >= 2) {
+          const reason = refuteReasons.get(finding.id);
+          return {
+            ...finding,
+            ledgerStatus: FINDING_LEDGER_STATUS.refuted,
+            ...(reason ? { refuteReason: reason } : {}),
+          };
+        }
+        return finding;
+      });
+    }
+  }
 
   // ── Step 4: Determine overall status ────────────────────────
-  const hasCritical = mergedFindings.some((f) => f.severity === 'critical');
-  const highCount = mergedFindings.filter((f) => f.severity === 'high').length;
+  const hasCritical = mergedFindings.some(
+    (f) => f.severity === 'critical' && f.ledgerStatus !== FINDING_LEDGER_STATUS.refuted,
+  );
+  const highCount = mergedFindings.filter(
+    (f) => f.severity === 'high' && f.ledgerStatus !== FINDING_LEDGER_STATUS.refuted,
+  ).length;
   const anyFailed = lensStatuses.includes('FAILED');
 
   let status: ReviewStatus;
@@ -674,7 +1154,7 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
   const summary =
     mergedFindings.length > 0
       ? `Fan-out review with ${resolvedLenses.length} lenses found ${mergedFindings.length} unique finding(s). Lenses: ${lensSummaryParts.join(', ')}.`
-      : `Fan-out review with ${resolvedLenses.length} lenses found no issues. All lenses passed.`;
+      : `Fan-out review with ${resolvedLenses.length} lenses found no issues. Lenses: ${lensSummaryParts.join(', ')}.`;
 
   return {
     status,
@@ -691,6 +1171,14 @@ export async function runFanOutReview(input: FanOutReviewInput): Promise<ReviewR
       provider: modelsUsed.length > 0 ? provider : 'none',
       model,
       tokensUsed: totalTokens,
+      // R2-N01: spread only the reported sides — a one-sided split must not
+      // write a measured zero for the side no voice reported.
+      ...(splitReported
+        ? {
+            ...(inputReported ? { inputTokensUsed: totalInputTokens } : {}),
+            ...(outputReported ? { outputTokensUsed: totalOutputTokens } : {}),
+          }
+        : {}),
       executionTimeMs,
       toolsRun: [],
       toolsSkipped: [],

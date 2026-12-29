@@ -6,11 +6,13 @@
  * skip the LLM and get static findings only.
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { AuditResult, LLMProvider, ReviewFinding, StaticAnalysisResult } from 'ghagga-core';
 import {
+  createGroqGenerateFn,
   createNodeExecutionContext,
+  createOpenAICompatibleGenerateFn,
   DEFAULT_MODELS,
   formatStaticAnalysisContext,
   initializeDefaultTools,
@@ -18,6 +20,7 @@ import {
   runAuditReport,
   runTools,
   toolRegistry,
+  warnGroqProviderDeprecated,
 } from 'ghagga-core';
 import { getConfigDir, getStoredToken, loadConfig } from '../lib/config.js';
 import { resolveProjectId } from '../lib/git.js';
@@ -36,6 +39,8 @@ export interface AuditOptions {
   model?: string;
   /** API key (overrides config/env) */
   apiKey?: string;
+  /** Base URL for provider openai-compatible. */
+  baseUrl?: string;
   /** Output format: 'text' (default) or 'json' */
   output?: string;
   /** Persist audit result to history file */
@@ -97,18 +102,49 @@ export async function auditCommand(targetPath: string, options: AuditOptions): P
       }
 
       if (!model) {
-        // A stored model belongs to the legacy provider — ignore it after remap
+        // A stored model belongs to the legacy provider — ignore it after remap.
+        // openai-compatible has no universal model, so do not invent one.
+        const storedModel = providerRemapped ? undefined : config.defaultModel;
         model =
-          (providerRemapped ? undefined : config.defaultModel) ??
-          DEFAULT_MODELS[provider as LLMProvider];
+          provider === 'openai-compatible'
+            ? storedModel
+            : (storedModel ?? DEFAULT_MODELS[provider as LLMProvider]);
       }
 
       if (!apiKey) {
         apiKey = process.env.GHAGGA_API_KEY ?? undefined;
+        if (!apiKey && provider === 'groq') {
+          apiKey = process.env.GROQ_API_KEY;
+        }
+        if (!apiKey && provider === 'openai-compatible') {
+          apiKey = process.env.OPENAI_COMPATIBLE_API_KEY;
+        }
         // gateway / cli-bridge can use the stored GitHub token (same as review)
         if (!apiKey && (provider === 'gateway' || provider === 'cli-bridge')) {
           apiKey = getStoredToken() ?? undefined;
         }
+      }
+
+      if (provider === 'groq') {
+        warnGroqProviderDeprecated();
+      }
+
+      if (provider === 'openai-compatible') {
+        const baseUrl = options.baseUrl?.trim() || process.env.OPENAI_COMPATIBLE_BASE_URL?.trim();
+        if (!baseUrl) {
+          tui.log.error(
+            '❌ openai-compatible provider requires a base URL.\n' +
+              '   Pass --base-url or set OPENAI_COMPATIBLE_BASE_URL.',
+          );
+          process.exit(1);
+        }
+        if (!model?.trim()) {
+          tui.log.error(
+            '❌ openai-compatible provider requires --model (or GHAGGA_MODEL). There is no universal default model.',
+          );
+          process.exit(1);
+        }
+        options.baseUrl = baseUrl;
       }
 
       // ollama, cli-bridge, and gateway (when self-hosted) don't require a key
@@ -204,12 +240,26 @@ export async function auditCommand(targetPath: string, options: AuditOptions): P
     let auditResult: AuditResult;
 
     try {
+      const resolvedProvider = provider ?? 'gateway';
+      const resolvedModel = model ?? DEFAULT_MODELS[resolvedProvider as LLMProvider];
+      const generateFn =
+        resolvedProvider === 'groq'
+          ? createGroqGenerateFn(resolvedModel, apiKey ?? '')
+          : resolvedProvider === 'openai-compatible'
+            ? createOpenAICompatibleGenerateFn({
+                baseUrl: options.baseUrl?.trim() || '',
+                apiKey: apiKey ?? '',
+                model: resolvedModel,
+              })
+            : undefined;
+
       auditResult = await runAuditReport({
         repoPath,
         staticContext,
-        provider: provider ?? 'gateway',
-        model: model ?? DEFAULT_MODELS[(provider ?? 'gateway') as LLMProvider],
+        provider: resolvedProvider,
+        model: resolvedModel,
         apiKey: apiKey ?? '',
+        ...(generateFn ? { generateFn } : {}),
         onProgress: options.output
           ? undefined
           : (event) => {
@@ -368,6 +418,8 @@ function persistAuditEntry(
       try {
         entries = JSON.parse(readFileSync(historyPath, 'utf-8')) as AuditHistoryEntry[];
       } catch {
+        // Non-critical trend history: don't abort the save, but surface the reset instead of silently wiping it.
+        tui.log.warn('⚠️  Existing audit history was unreadable; starting a fresh history file');
         entries = [];
       }
     }
@@ -387,7 +439,9 @@ function persistAuditEntry(
       entries = entries.slice(entries.length - MAX_AUDIT_ENTRIES);
     }
 
-    writeFileSync(historyPath, `${JSON.stringify(entries, null, 2)}\n`, 'utf-8');
+    const tmpPath = `${historyPath}.tmp`;
+    writeFileSync(tmpPath, `${JSON.stringify(entries, null, 2)}\n`, 'utf-8');
+    renameSync(tmpPath, historyPath); // atomic on POSIX — never truncate existing history mid-write
     tui.log.success('✅ Audit saved to history');
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

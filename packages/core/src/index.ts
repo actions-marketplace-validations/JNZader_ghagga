@@ -14,11 +14,13 @@ export { reviewPipeline } from './pipeline.js';
 export type {
   ConsensusStance,
   ConsensusVote,
+  FindingLedgerStatus,
   FindingSeverity,
   FindingSource,
   // Diagnostic types
   Hypothesis,
   HypothesisConfidence,
+  LensExploitability,
   ListObservationsOptions,
   LLMProvider,
   MemoryObservation,
@@ -32,6 +34,7 @@ export type {
   ProgressCallback,
   ProgressEvent,
   ProviderChainEntry,
+  Reachability,
   ReviewContext,
   ReviewFinding,
   // Input types
@@ -48,6 +51,7 @@ export type {
   StaticAnalysisResult,
   ToolResult,
   ToolStatus,
+  VulnerabilityType,
   // Agent types
   WorkflowSpecialist,
 } from './types.js';
@@ -83,6 +87,7 @@ export {
   registerLens,
   resetLensRegistry,
   runFanOutReview,
+  stampFindingLedger,
   validateLens,
 } from './agents/fan-out-lenses.js';
 
@@ -101,10 +106,19 @@ export {
   DEFAULT_MODELS,
   DEFAULT_SETTINGS,
   DEFAULT_VERSIONING_CONFIG,
+  FINDING_LEDGER_STATUS,
+  LENS_EXPLOITABILITY_VALUES,
+  REACHABILITY_VALUES,
+  VULNERABILITY_TYPES,
 } from './types.js';
 
 // ─── Utilities (for advanced usage) ─────────────────────────────
 
+export type { UntestedHunk, UntestedHunkReport } from './diff/untested-hunks.js';
+export {
+  detectUntestedHunks,
+  formatUntestedHunksPrompt,
+} from './diff/untested-hunks.js';
 export type {
   ContextLevel,
   ProgressiveContextInput,
@@ -130,7 +144,7 @@ export {
   REDACTED_CONTENT,
   ZERO_ACCESS_PATTERNS,
 } from './utils/path-protection.js';
-export { detectStacks } from './utils/stack-detect.js';
+export { detectStacks, refineStacksFromText } from './utils/stack-detect.js';
 export {
   calculateRateSchedule,
   calculateTokenBudget,
@@ -152,6 +166,13 @@ export {
   OPENCODE_ENV_BY_PREFIX,
   sanitizeErrorMessage,
 } from './providers/cli-bridge.js';
+export {
+  createExplanationOllamaGenerateFn,
+  type ExplanationGenerateResult,
+  type ExplanationGenerateTextFn,
+  generateExplanation,
+  resolveExplanationGenerateFn,
+} from './providers/explanation-generate-fn.js';
 export type { GatewayOptions, GatewayResponse } from './providers/gateway.js';
 export { generateViaGateway } from './providers/gateway.js';
 export type {
@@ -164,15 +185,24 @@ export {
   fetchGatewayProviders,
   validateProviderChain,
 } from './providers/gateway-discovery.js';
-export type { GenerateResult, GenerateTextFn } from './providers/generate-fn.js';
+export type {
+  GenerateResult,
+  GenerateTextFn,
+  OpenAICompatibleGenerateOptions,
+} from './providers/generate-fn.js';
 export {
   createCLIBridgeGenerateFn,
   createGatewayGenerateFn,
+  createGroqGenerateFn,
   createOllamaGenerateFn,
+  createOpenAICompatibleGenerateFn,
+  GROQ_DEPRECATION_WARNING,
+  warnGroqProviderDeprecated,
 } from './providers/generate-fn.js';
 
 // ─── Issue-Triage Agent (issue-triage feature) ──────────────────
 
+export { discoverCodePaths, discoverSearchTerms } from './agents/issue-code-discovery.js';
 export type {
   IssueClassification,
   IssueComment,
@@ -190,6 +220,28 @@ export { ISSUE_TRIAGE_SYSTEM } from './agents/prompts.js';
 
 // ─── Negative Examples ──────────────────────────────────────────
 
+export type {
+  NegativePattern,
+  NegativePatternInput,
+  NegativePatternSource,
+} from './memory/negative-patterns.js';
+export {
+  buildNegativePatternPrompt,
+  deleteNegativePatternsByFindingHash,
+  extractNegativePatterns,
+  extractNegativePatternsFromDismissal,
+  formatNegativePatternContext,
+  GENERIC_NEGATIVE_PATTERN_STACK,
+  isDismissedSecurityFinding,
+  isSecurityFinding,
+  MAX_NEGATIVE_PATTERN_ENTRIES,
+  MAX_NEGATIVE_PATTERN_TOKENS,
+  NEGATIVE_PATTERN_OBSERVATION_TYPE,
+  parseNegativePattern,
+  persistNegativePattern,
+  persistNegativePatternsFromReview,
+  searchNegativePatternsForStacks,
+} from './memory/negative-patterns.js';
 export {
   fingerprintContext,
   fingerprintFinding,
@@ -240,12 +292,26 @@ export {
   buildStatsBar,
   categorizeFiles,
   FILE_CATEGORIES,
+  formatBlastRadiusSection,
   formatFileCategorySummary,
   formatReviewComment,
+  formatSecurityCoverageSection,
+  formatUntestedHunksSection,
   REVIEW_COMMENT_MARKER,
   SEVERITY_EMOJI,
   STATUS_EMOJI,
+  sanitizeInlineCodeName,
 } from './format.js';
+export { DIGEST_ISSUE_MARKER, formatDigestIssue } from './format-digest.js';
+export {
+  buildInlineCommentBody,
+  findingLocationKey,
+  findingsFixedSince,
+  INLINE_SEVERITIES,
+  inlineCommentMarker,
+  MAX_INLINE_COMMENTS,
+  selectInlineFindings,
+} from './review-comment-ux.js';
 export { isValidGithubLogin, sanitizeMarkdownText, sanitizeTableCell } from './sanitize.js';
 
 // ─── Extensible Tool System ─────────────────────────────────────
@@ -260,6 +326,7 @@ export type {
   ToolCategory,
   ToolDefinition,
   ToolName,
+  ToolScanScope,
   ToolTier,
 } from './tools/index.js';
 
@@ -280,6 +347,19 @@ export {
 // ─── SARIF Output ───────────────────────────────────────────────
 
 export type {
+  AISVSCategory,
+  AISVSCheck,
+  AISVSFinding,
+  AISVSReport,
+  AISVSSeverity,
+} from './aisvs.js';
+export {
+  AISVS_CHECKS,
+  buildAISVSReport,
+  formatAISVSReport,
+  scanContentForAISVS,
+} from './aisvs.js';
+export type {
   SarifDocument,
   SarifLevel,
   SarifLocation,
@@ -287,6 +367,99 @@ export type {
   SarifRule,
 } from './sarif/index.js';
 export { buildSarif } from './sarif/index.js';
+export type { AisvsScanInput } from './security/aisvs-scan.js';
+export {
+  AISVS_SOURCE,
+  isLlmSecurityApplicable,
+  mapAisvsFinding,
+  runAisvsStaticScanIfApplicable,
+  scanDiffForAisvs,
+} from './security/aisvs-scan.js';
+export type { SecurityCheckDecision, SecurityCheckThreshold } from './security/check-decision.js';
+export {
+  DEFAULT_SECURITY_CHECK_THRESHOLD,
+  decideSecurityCheck,
+  normalizeSecurityCheckThreshold,
+  SECURITY_CHECK_THRESHOLDS,
+  securityFindingsAtThreshold,
+  shouldUpdateSecurityCheck,
+} from './security/check-decision.js';
+export {
+  attachVulnerabilityType,
+  mapBanditTestId,
+  mapFindingToVulnerabilityType,
+  mapGosecRuleId,
+  mapSemgrepCheckId,
+  mapZizmorRuleId,
+} from './security/map-static-vulnerability.js';
+export type {
+  CollectSecurityCoverageInput,
+  SecurityClassCoverage,
+  SecurityCoverageReport,
+  SecurityCoverageStatus,
+  SecurityCoverageVia,
+  SecurityOmitReason,
+} from './security/security-coverage.js';
+export {
+  collectSecurityCoverage,
+  shouldRenderSecurityCoverage,
+} from './security/security-coverage.js';
+export type { VulnerabilityLensSelectionInput } from './security/select-vulnerability-lenses.js';
+export {
+  expandSecurityLensNames,
+  selectVulnerabilityTypes,
+} from './security/select-vulnerability-lenses.js';
+export type {
+  SecuritySuggestionCheck,
+  SecuritySuggestionCheckInput,
+  SecuritySuggestionVerdict,
+} from './security/suggestion-re-review.js';
+export {
+  applySecuritySuggestionReReview,
+  checkSecuritySuggestion,
+  degradeSuggestionsForSecurityRegressions,
+  HUMAN_REVIEW_SUGGESTION,
+  HUMAN_REVIEW_SUGGESTION_PREFIX,
+  isHumanReviewSuggestion,
+  isSecuritySuggestionFinding,
+  reReviewSecuritySuggestionsWithLlm,
+} from './security/suggestion-re-review.js';
+export type {
+  DiffScanLine,
+  VariantSearchInput,
+  VariantSignature,
+  VariantSignatureKind,
+} from './security/variant-search.js';
+export {
+  appendSecurityVariants,
+  collectDiffScanLines,
+  DEFAULT_MAX_SECURITY_VARIANTS,
+  extractVariantSignatures,
+  VARIANT_SEARCH_SOURCE,
+} from './security/variant-search.js';
+export type { VulnerabilityCoverageSummary } from './security/vulnerability-coverage.js';
+export {
+  groupFindingsByVulnerabilityType,
+  summarizeVulnerabilityCoverage,
+} from './security/vulnerability-coverage.js';
+export type { SecurityReviewLens } from './security/vulnerability-lenses.js';
+export {
+  getSecurityVulnerabilityLens,
+  SECURITY_VULNERABILITY_LENSES,
+} from './security/vulnerability-lenses.js';
+export type { VulnerabilityTypeInfo } from './security/vulnerability-types.js';
+export {
+  GENERIC_SECURITY_LENS_NAME,
+  getVulnerabilityTypeInfo,
+  isSecurityLensName,
+  isVulnerabilityType,
+  lensNameForVulnerabilityType,
+  listVulnerabilityTypes,
+  SECURITY_LENS_PREFIX,
+  vulnerabilityTypeFromLensName,
+} from './security/vulnerability-types.js';
+export type { GraphRefInput, HeadTrustInput } from './trust/source.js';
+export { chooseGraphRef, mayUseRepoSource } from './trust/source.js';
 
 // ─── Checklist ─────────────────────────────────────────────────
 
@@ -345,36 +518,55 @@ export {
 // ─── Dependency Graph & Blast-Radius ────────────────────────────
 
 export type {
+  BlastRadiusDiagram,
+  BlastRadiusDiagramEdge,
+  BlastRadiusDiagramMeta,
+  BlastRadiusDiagramNode,
+  BlastRadiusDiagramNodeRole,
   BlastRadiusMetadata,
   BlastRadiusOptions,
   BlastRadiusResult,
   BuildGraphFromScipOptions,
+  CollectFileNeighborhoodsOptions,
   DependencyGraph,
   ExportInfo,
   Extractor,
+  FileNeighborhood,
   FilesystemGraphLoaderOptions,
+  FormatGraphNeighborhoodOptions,
   GraphLoader,
   GraphMetadata,
+  GraphNeighborhoodFormatResult,
   GraphNode,
   ImportInfo,
   Index,
   MergeScipIndexesInput,
   MergeScipIndexesResult,
+  MermaidEdgeInput,
+  MermaidMetaInput,
+  MermaidNodeInput,
   RegexSupportedLanguage,
   ScipOnlyLanguage,
   SupportedLanguage,
 } from './graph/index.js';
 
 export {
+  assertDiagramJsonBudget,
+  BLAST_RADIUS_DIAGRAM_MAX_JSON_CHARS,
   buildGraph,
   buildGraphFromScip,
   buildGraphIncremental,
   buildReverseIndex,
+  clusterOfPath,
+  collectFileNeighborhoods,
   computeBlastRadius,
+  DEFAULT_GRAPH_CONTEXT_MAX_TOKENS,
   DEFAULT_TRAVERSAL_DEPTH,
   detectLanguage,
   EXCLUDED_DIRS,
   FilesystemGraphLoader,
+  formatGraphNeighborhood,
+  formatGraphNeighborhoodContext,
   GitHubApiGraphLoader,
   GRAPH_STALE_DAYS,
   GRAPH_VERSION,
@@ -383,14 +575,22 @@ export {
   isTestFile,
   LANGUAGE_EXTENSIONS,
   MAX_BLAST_RADIUS_FILES,
+  MAX_DIAGRAM_EDGES,
+  MAX_DIAGRAM_LABEL_CHARS,
+  MAX_DIAGRAM_NODES,
+  MAX_EXPORTED_SYMBOLS_PER_FILE,
   MAX_GRAPH_SIZE_BYTES,
+  MAX_NEIGHBORHOOD_FILES,
+  MAX_NEIGHBORS_PER_FILE,
   mergeScipIndexes,
   NullGraphLoader,
   PreloadedGraphLoader,
   parseScipIndex,
   REGEX_SUPPORTED_LANGUAGES,
+  renderMermaidDiagram,
   resolveImportPath,
   SCIP_ONLY_LANGUAGES,
+  sanitizeMermaidLabel,
   TEST_FILE_PATTERNS,
   validateGraph,
   validateMetadata,
@@ -399,18 +599,27 @@ export {
 // ─── Health ─────────────────────────────────────────────────────
 
 export type {
+  DigestInputs,
+  DigestReviewGroup,
+  FileRisk,
   HealthHistoryEntry,
   HealthRecommendation,
   HealthScore,
   HealthTrend,
+  ReviewRow,
 } from './health/index.js';
 export {
+  aggregateHealth,
   computeHealthScore,
   computeTrend,
   formatTopIssues,
   generateRecommendations,
   getScoreColor,
   loadHistory,
+  MAX_RANKED_FILES,
+  RANKING_WINDOW_DAYS,
+  RECENCY_FULL_DAYS,
+  rankFileRisk,
   SEVERITY_WEIGHTS,
   saveHistory,
 } from './health/index.js';
@@ -635,3 +844,18 @@ export type {
 } from './search/index.js';
 
 export { SearchEngine, SearchIndexer, STOP_WORDS, tokenize } from './search/index.js';
+
+// ─── Read-only Explanation Contracts ───────────────────────────
+
+export type {
+  AnsweredExplanationOutcome,
+  ExplanationIdentity,
+  ExplanationMetadata,
+  ExplanationOutcome,
+  ExplanationOutcomeKind,
+  ExplanationRequest,
+  ExplanationSnapshot,
+  ExplanationSnapshotFile,
+  NonAnswerExplanationOutcome,
+} from './explanation.js';
+export { EXPLANATION_OUTCOME } from './explanation.js';

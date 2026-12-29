@@ -1,9 +1,10 @@
 {
   "name": "@ghagga/action",
-  "version": "3.0.3",
+  "version": "3.0.11",
   "private": true,
+  "type": "module",
   "scripts": {
-    "build": "ncc build src/index.ts -o dist --source-map --license licenses.txt -t -e @xenova/transformers",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node24 --outfile=dist/index.js --sourcemap --external:@xenova/transformers --legal-comments=none --banner:js=\"import { createRequire as __ghaggaCreateRequire } from 'node:module'; const require = __ghaggaCreateRequire(import.meta.url);\"",
     "build:tsc": "tsc",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
@@ -13,20 +14,20 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@actions/cache": "^6.1.0",
+    "@actions/cache": "^6.3.0",
     "@actions/core": "^3.0.1",
     "@actions/exec": "^3.0.0",
     "@actions/github": "^9.1.1",
-    "ghagga-core": "workspace:*",
-    "fts5-sql-bundle": "^1.0.2"
+    "fts5-sql-bundle": "^1.0.2",
+    "ghagga-core": "workspace:*"
   },
   "devDependencies": {
-    "@stryker-mutator/core": "^9.6.1",
-    "@stryker-mutator/typescript-checker": "^9.6.1",
-    "@stryker-mutator/vitest-runner": "^9.6.1",
-    "@types/node": "^26.1.0",
-    "@vercel/ncc": "^0.44.1",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.10"
+    "@stryker-mutator/core": "^10.2.0",
+    "@stryker-mutator/typescript-checker": "^10.2.0",
+    "@stryker-mutator/vitest-runner": "^10.2.0",
+    "@types/node": "^26.6.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

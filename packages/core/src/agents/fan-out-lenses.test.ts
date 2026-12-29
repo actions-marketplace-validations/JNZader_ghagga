@@ -26,12 +26,15 @@ import {
   LENS_TYPING,
   loadLensesFromDir,
   mergeFindings,
+  parseRefuterVerdicts,
   type ReviewLens,
   registerLens,
   resetLensRegistry,
   runFanOutReview,
+  stampFindingLedger,
   validateLens,
 } from './fan-out-lenses.js';
+import { COMPACT_CALIBRATION, OUTPUT_STYLE_CALIBRATION, REVIEW_CALIBRATION } from './prompts.js';
 
 // ─── Helpers ────────────────────────────────────────────────────
 
@@ -97,6 +100,16 @@ describe('Lens Registry', () => {
     ]);
   });
 
+  it('security lens asks for reachability and exploitability', () => {
+    expect(LENS_SECURITY.system).toContain('SOURCE: [file:line]');
+    expect(LENS_SECURITY.system).toContain('probably validated upstream');
+    expect(LENS_SECURITY.system).toContain('SINK: [file:line]');
+    expect(LENS_SECURITY.system).toContain('REACHABILITY: [external|internal|unreachable]');
+    expect(LENS_SECURITY.system).toContain(
+      'EXPLOITABILITY: [trivial|moderate|difficult|theoretical]',
+    );
+  });
+
   it('getLens returns built-in lenses by name', () => {
     expect(getLens('security')).toBe(LENS_SECURITY);
     expect(getLens('performance')).toBe(LENS_PERFORMANCE);
@@ -133,9 +146,11 @@ describe('Lens Registry', () => {
   it('getAllLenses includes built-in and custom lenses', () => {
     registerLens({ name: 'custom', label: 'Custom', system: 'Custom prompt.' });
     const all = getAllLenses();
-    expect(all.length).toBe(6);
+    expect(all.length).toBe(18);
     expect(all.map((l) => l.name)).toContain('custom');
     expect(all.map((l) => l.name)).toContain('security');
+    expect(all.map((l) => l.name)).toContain('security-injection');
+    expect(all.map((l) => l.name)).toContain('security-llm');
   });
 
   it('resetLensRegistry clears custom registrations', () => {
@@ -207,6 +222,26 @@ describe('mergeFindings', () => {
     expect(merged.map((f) => f.severity)).toEqual(['critical', 'high', 'low']);
   });
 
+  it('keeps distinct vulnerability classes on the same line', () => {
+    const findings = [
+      makeFinding({
+        file: 'a.ts',
+        line: 10,
+        severity: 'high',
+        message: 'SQL injection',
+        vulnerabilityType: 'injection',
+      }),
+      makeFinding({
+        file: 'a.ts',
+        line: 10,
+        severity: 'high',
+        message: 'Missing authz',
+        vulnerabilityType: 'authz',
+      }),
+    ];
+    expect(mergeFindings(findings)).toHaveLength(2);
+  });
+
   it('keeps first finding when duplicate has equal severity', () => {
     const findings = [
       makeFinding({ file: 'a.ts', line: 5, severity: 'medium', message: 'First' }),
@@ -215,6 +250,95 @@ describe('mergeFindings', () => {
     const merged = mergeFindings(findings);
     expect(merged).toHaveLength(1);
     expect(merged[0]?.message).toBe('First');
+  });
+});
+
+// ─── stampFindingLedger ─────────────────────────────────────────
+
+describe('stampFindingLedger', () => {
+  it('stamps per-lens ids without mutating inputs', () => {
+    const security1 = makeFinding({
+      category: 'security',
+      file: 'auth.ts',
+      line: 10,
+      message: 'SQL injection',
+    });
+    const security2 = makeFinding({
+      category: 'security',
+      file: 'session.ts',
+      line: 4,
+      message: 'Weak session',
+    });
+    const contrarian = makeFinding({
+      category: 'contrarian',
+      file: 'index.ts',
+      line: 7,
+      message: 'Whole-diff issue',
+    });
+
+    const stamped = stampFindingLedger([security1, security2, contrarian]);
+
+    expect(stamped.map((f) => f.id)).toEqual(['security-001', 'security-002', 'contrarian-001']);
+    expect(stamped[0]).toMatchObject({
+      lens: 'security',
+      location: 'auth.ts:10',
+      ledgerStatus: 'open',
+      evidence: 'SQL injection',
+    });
+    expect(stamped[1]).toMatchObject({
+      lens: 'security',
+      location: 'session.ts:4',
+      ledgerStatus: 'open',
+      evidence: 'Weak session',
+    });
+    expect(stamped[2]).toMatchObject({
+      lens: 'contrarian',
+      location: 'index.ts:7',
+      ledgerStatus: 'open',
+      evidence: 'Whole-diff issue',
+    });
+
+    expect(security1.id).toBeUndefined();
+    expect(security1.ledgerStatus).toBeUndefined();
+    expect(security1.lens).toBeUndefined();
+    expect(security2.id).toBeUndefined();
+    expect(contrarian.id).toBeUndefined();
+  });
+
+  it('uses unknown lens and file-only location when category or line is missing', () => {
+    const stamped = stampFindingLedger([
+      makeFinding({ category: '', file: 'orphan.ts', line: undefined, message: 'No lens' }),
+    ]);
+
+    expect(stamped[0]).toMatchObject({
+      id: 'unknown-001',
+      lens: 'unknown',
+      location: 'orphan.ts',
+      ledgerStatus: 'open',
+      evidence: 'No lens',
+    });
+  });
+});
+
+// ─── parseRefuterVerdicts ───────────────────────────
+
+describe('parseRefuterVerdicts', () => {
+  it('maps two IDs with one refute and one stands', () => {
+    const verdicts = parseRefuterVerdicts('security-001: refute\nsecurity-002: stands');
+    expect(verdicts.get('security-001')).toBe('refute');
+    expect(verdicts.get('security-002')).toBe('stands');
+    expect(verdicts.size).toBe(2);
+  });
+
+  it('omits missing IDs from the map', () => {
+    const verdicts = parseRefuterVerdicts('security-001: refute');
+    expect(verdicts.has('security-002')).toBe(false);
+    expect(verdicts.get('security-001')).toBe('refute');
+  });
+
+  it('returns an empty map for garbage text', () => {
+    expect(parseRefuterVerdicts('not a verdict block at all')).toEqual(new Map());
+    expect(parseRefuterVerdicts('')).toEqual(new Map());
   });
 });
 
@@ -315,6 +439,77 @@ describe('runFanOutReview', () => {
 
     // Same file:line from 2 lenses → deduped to 1
     expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]?.id).toBeDefined();
+  });
+
+  it('stamps a ledger on merged fan-out findings', async () => {
+    const fn = makeFakeGenerateFn(
+      FINDING_RESPONSE('critical', 'security', 'auth.ts', 10, 'SQL injection'),
+    );
+
+    const result = await runFanOutReview(makeInput({ generateFns: [fn], lenses: ['security'] }));
+
+    expect(result.findings[0]).toMatchObject({
+      id: 'security-001',
+      lens: 'security',
+      location: 'auth.ts:10',
+      ledgerStatus: 'open',
+    });
+  });
+
+  it('expands the generic security lens when the diff matches typed signals', async () => {
+    const fn = makeFakeGenerateFn(PASSED_RESPONSE);
+    await runFanOutReview(
+      makeInput({
+        generateFns: [fn],
+        lenses: ['security'],
+        diff: `diff --git a/src/auth/jwt.ts b/src/auth/jwt.ts
+--- a/src/auth/jwt.ts
++++ b/src/auth/jwt.ts
+@@ -1,1 +1,2 @@
++import jwt from 'jsonwebtoken';
+`,
+      }),
+    );
+
+    expect(fn.mock.calls.length).toBeGreaterThan(1);
+    const systems = fn.mock.calls.map((call) => String(call[0]));
+    expect(systems.some((system) => system.includes('specializing in JWT'))).toBe(true);
+    expect(
+      systems.some((system) =>
+        system.includes('You are a security-focused code reviewer. Analyze ONLY security aspects'),
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps category security and stamps vulnerabilityType for typed lenses', async () => {
+    const fn = makeFakeGenerateFn(
+      FINDING_RESPONSE('high', 'security', 'src/auth/jwt.ts', 4, 'Token verified without expiry'),
+    );
+    const result = await runFanOutReview(
+      makeInput({
+        generateFns: [fn],
+        lenses: ['security-jwt'],
+      }),
+    );
+
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(result.findings[0]?.category).toBe('security');
+    expect(result.findings[0]?.vulnerabilityType).toBe('jwt');
+  });
+
+  it('keeps overall PASSED when a lens is INCONCLUSIVE with no findings', async () => {
+    const inconclusive = `STATUS: INCONCLUSIVE
+SUMMARY: Could not decide.
+FINDINGS:
+`;
+    const result = await runFanOutReview(
+      makeInput({ generateFns: [makeFakeGenerateFn(inconclusive)], lenses: ['security'] }),
+    );
+
+    expect(result.status).toBe('PASSED');
+    expect(result.findings).toHaveLength(0);
+    expect(result.summary).toContain('INCONCLUSIVE');
   });
 
   it('returns NEEDS_HUMAN_REVIEW when some lenses FAIL and no critical', async () => {
@@ -410,6 +605,363 @@ describe('runFanOutReview', () => {
     // fn2 → lens 1 (performance)
     expect(fn1).toHaveBeenCalledTimes(2);
     expect(fn2).toHaveBeenCalledTimes(1);
+  });
+
+  it('pins every lens to generateFns[0] when pinLensesToFirst is true', async () => {
+    const fn1 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const fn2 = makeFakeGenerateFn(PASSED_RESPONSE);
+
+    await runFanOutReview(
+      makeInput({
+        generateFns: [fn1, fn2],
+        lenses: ['security', 'performance', 'error-handling'],
+        pinLensesToFirst: true,
+      }),
+    );
+
+    expect(fn1).toHaveBeenCalledTimes(3);
+    expect(fn2).toHaveBeenCalledTimes(0);
+  });
+
+  it('keeps round-robin when pinLensesToFirst is false', async () => {
+    const fn1 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const fn2 = makeFakeGenerateFn(PASSED_RESPONSE);
+
+    await runFanOutReview(
+      makeInput({
+        generateFns: [fn1, fn2],
+        lenses: ['security', 'performance', 'error-handling'],
+        pinLensesToFirst: false,
+      }),
+    );
+
+    expect(fn1).toHaveBeenCalledTimes(2);
+    expect(fn2).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed when pinLensesToFirst is true and generateFns is empty', async () => {
+    await expect(
+      runFanOutReview(
+        makeInput({
+          generateFns: [],
+          lenses: ['security'],
+          pinLensesToFirst: true,
+        }),
+      ),
+    ).rejects.toThrow(/pinLensesToFirst requires a non-empty generateFns array/);
+  });
+
+  it('fails closed when pinLensesToFirst is true and generateFns is omitted', async () => {
+    await expect(
+      runFanOutReview(
+        makeInput({
+          lenses: ['security'],
+          pinLensesToFirst: true,
+        }),
+      ),
+    ).rejects.toThrow(/pinLensesToFirst requires a non-empty generateFns array/);
+  });
+
+  it('pins lenses to fn1 and runs one unlensed contrarian on fn2', async () => {
+    const fn1 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const fn2 = makeFakeGenerateFn(PASSED_RESPONSE);
+
+    await runFanOutReview(
+      makeInput({
+        generateFns: [fn1, fn2],
+        lenses: ['security', 'performance', 'error-handling'],
+        pinLensesToFirst: true,
+        contrarianCount: 1,
+      }),
+    );
+
+    expect(fn1).toHaveBeenCalledTimes(3);
+    expect(fn2).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects contrarianCount without pinLensesToFirst', async () => {
+    const fn1 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const fn2 = makeFakeGenerateFn(PASSED_RESPONSE);
+
+    await expect(
+      runFanOutReview(
+        makeInput({
+          generateFns: [fn1, fn2],
+          lenses: ['security'],
+          contrarianCount: 1,
+        }),
+      ),
+    ).rejects.toThrow(/contrarianCount/);
+  });
+
+  it('rejects pin + contrarianCount 1 when generateFns is too short', async () => {
+    const fn1 = makeFakeGenerateFn(PASSED_RESPONSE);
+
+    await expect(
+      runFanOutReview(
+        makeInput({
+          generateFns: [fn1],
+          lenses: ['security'],
+          pinLensesToFirst: true,
+          contrarianCount: 1,
+        }),
+      ),
+    ).rejects.toThrow(/contrarianCount/);
+  });
+
+  it('merges unlensed contrarian findings with category contrarian', async () => {
+    const fn1 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const fn2 = makeFakeGenerateFn(
+      FINDING_RESPONSE('high', 'security', 'auth.ts', 10, 'Unlensed whole-diff issue'),
+    );
+
+    const result = await runFanOutReview(
+      makeInput({
+        generateFns: [fn1, fn2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        contrarianCount: 1,
+      }),
+    );
+
+    expect(result.findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          file: 'auth.ts',
+          message: 'Unlensed whole-diff issue',
+          category: 'contrarian',
+          source: 'ai',
+        }),
+      ]),
+    );
+  });
+
+  it('fails closed when contrarianCount is 0 or 1.5', async () => {
+    const fn1 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const fn2 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const base = {
+      generateFns: [fn1, fn2],
+      lenses: ['security'] as string[],
+      pinLensesToFirst: true,
+    };
+
+    await expect(runFanOutReview(makeInput({ ...base, contrarianCount: 0 }))).rejects.toThrow(
+      /contrarianCount/,
+    );
+    await expect(runFanOutReview(makeInput({ ...base, contrarianCount: 1.5 }))).rejects.toThrow(
+      /contrarianCount/,
+    );
+  });
+
+  it('2-of-2 refute marks the critical finding refuted and does not FAILED from hasCritical', async () => {
+    const lensFn = makeFakeGenerateFn(
+      FINDING_RESPONSE('critical', 'security', 'auth.ts', 10, 'SQL injection'),
+    );
+    const refuter1 = makeFakeGenerateFn('security-001: refute speculative');
+    const refuter2 = makeFakeGenerateFn('security-001: refute speculative');
+
+    const result = await runFanOutReview(
+      makeInput({
+        generateFns: [lensFn, refuter1, refuter2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        refuterCount: 2,
+      }),
+    );
+
+    expect(result.findings[0]).toMatchObject({
+      id: 'security-001',
+      ledgerStatus: 'refuted',
+      refuteReason: 'speculative',
+    });
+    expect(result.status).not.toBe('FAILED');
+    expect(lensFn).toHaveBeenCalledTimes(1);
+    expect(refuter1).toHaveBeenCalledTimes(1);
+    expect(refuter2).toHaveBeenCalledTimes(1);
+  });
+
+  it('injects stack-scoped negative security patterns into the refuter prompt', async () => {
+    const lensFn = makeFakeGenerateFn(
+      FINDING_RESPONSE('critical', 'security', 'auth.ts', 10, 'SQL injection'),
+    );
+    const refuter1 = makeFakeGenerateFn('security-001: stands');
+    const refuter2 = makeFakeGenerateFn('security-001: stands');
+    const negativePatternsPrompt =
+      '## Previously dismissed security patterns for this stack\n\nThese security patterns were discarded before on stack(s): go.';
+
+    await runFanOutReview(
+      makeInput({
+        generateFns: [lensFn, refuter1, refuter2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        refuterCount: 2,
+        negativePatternsPrompt,
+      }),
+    );
+
+    expect(refuter1).toHaveBeenCalledWith(
+      expect.stringContaining('Previously dismissed security patterns for this stack'),
+      expect.any(String),
+    );
+    expect(refuter2).toHaveBeenCalledWith(
+      expect.stringContaining('discarded before on stack(s): go'),
+      expect.any(String),
+    );
+  });
+
+  it('1 refute + 1 stands keeps the critical finding open', async () => {
+    const lensFn = makeFakeGenerateFn(
+      FINDING_RESPONSE('critical', 'security', 'auth.ts', 10, 'SQL injection'),
+    );
+    const refuter1 = makeFakeGenerateFn('security-001: refute duplicate');
+    const refuter2 = makeFakeGenerateFn('security-001: stands');
+
+    const result = await runFanOutReview(
+      makeInput({
+        generateFns: [lensFn, refuter1, refuter2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        refuterCount: 2,
+      }),
+    );
+
+    expect(result.findings[0]?.ledgerStatus).toBe('open');
+    expect(refuter1).toHaveBeenCalledTimes(1);
+    expect(refuter2).toHaveBeenCalledTimes(1);
+  });
+
+  it('both refuters omitting the id keeps the critical finding open', async () => {
+    const lensFn = makeFakeGenerateFn(
+      FINDING_RESPONSE('critical', 'security', 'auth.ts', 10, 'SQL injection'),
+    );
+    const refuter1 = makeFakeGenerateFn('unrelated-999: refute');
+    const refuter2 = makeFakeGenerateFn('');
+
+    const result = await runFanOutReview(
+      makeInput({
+        generateFns: [lensFn, refuter1, refuter2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        refuterCount: 2,
+      }),
+    );
+
+    expect(result.findings[0]?.ledgerStatus).toBe('open');
+  });
+
+  it('sends high findings to the refuter and keeps a bare refute from counting', async () => {
+    const lensFn = makeFakeGenerateFn(
+      FINDING_RESPONSE('high', 'security', 'auth.ts', 12, 'Missing authorization check'),
+    );
+    const bare1 = makeFakeGenerateFn('security-001: refute');
+    const bare2 = makeFakeGenerateFn('security-001: refute');
+
+    const bare = await runFanOutReview(
+      makeInput({
+        generateFns: [lensFn, bare1, bare2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        refuterCount: 2,
+      }),
+    );
+    expect(bare1).toHaveBeenCalledTimes(1);
+    expect(bare.findings[0]?.ledgerStatus).toBe('open');
+
+    const reasoned1 = makeFakeGenerateFn('security-001: refute test-only');
+    const reasoned2 = makeFakeGenerateFn('security-001: refute test-only');
+    const reasoned = await runFanOutReview(
+      makeInput({
+        generateFns: [lensFn, reasoned1, reasoned2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        refuterCount: 2,
+      }),
+    );
+    expect(reasoned.findings[0]).toMatchObject({
+      ledgerStatus: 'refuted',
+      refuteReason: 'test-only',
+    });
+  });
+
+  it('skips refuter generateFns when there are no critical findings', async () => {
+    const lensFn = makeFakeGenerateFn(PASSED_RESPONSE);
+    const refuter1 = makeFakeGenerateFn('security-001: refute');
+    const refuter2 = makeFakeGenerateFn('security-001: refute');
+
+    await runFanOutReview(
+      makeInput({
+        generateFns: [lensFn, refuter1, refuter2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        refuterCount: 2,
+      }),
+    );
+
+    expect(lensFn).toHaveBeenCalledTimes(1);
+    expect(refuter1).toHaveBeenCalledTimes(0);
+    expect(refuter2).toHaveBeenCalledTimes(0);
+  });
+
+  it('fails closed for refuterCount without pin, count 1, or short generateFns', async () => {
+    const fn1 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const fn2 = makeFakeGenerateFn(PASSED_RESPONSE);
+    const fn3 = makeFakeGenerateFn(PASSED_RESPONSE);
+
+    await expect(
+      runFanOutReview(
+        makeInput({
+          generateFns: [fn1, fn2, fn3],
+          lenses: ['security'],
+          refuterCount: 2,
+        }),
+      ),
+    ).rejects.toThrow(/refuterCount/);
+
+    await expect(
+      runFanOutReview(
+        makeInput({
+          generateFns: [fn1, fn2, fn3],
+          lenses: ['security'],
+          pinLensesToFirst: true,
+          refuterCount: 1,
+        }),
+      ),
+    ).rejects.toThrow(/refuterCount/);
+
+    await expect(
+      runFanOutReview(
+        makeInput({
+          generateFns: [fn1, fn2],
+          lenses: ['security'],
+          pinLensesToFirst: true,
+          refuterCount: 2,
+        }),
+      ),
+    ).rejects.toThrow(/refuterCount/);
+  });
+
+  it('indexes lenses [0], contrarian [1], refuters [2][3] when pin + contrarian 1 + refuter 2', async () => {
+    const lensFn = makeFakeGenerateFn(
+      FINDING_RESPONSE('critical', 'security', 'auth.ts', 10, 'SQL injection'),
+    );
+    const contrarianFn = makeFakeGenerateFn(PASSED_RESPONSE);
+    const refuter1 = makeFakeGenerateFn('security-001: refute');
+    const refuter2 = makeFakeGenerateFn('security-001: refute');
+
+    await runFanOutReview(
+      makeInput({
+        generateFns: [lensFn, contrarianFn, refuter1, refuter2],
+        lenses: ['security'],
+        pinLensesToFirst: true,
+        contrarianCount: 1,
+        refuterCount: 2,
+      }),
+    );
+
+    expect(lensFn).toHaveBeenCalledTimes(1);
+    expect(contrarianFn).toHaveBeenCalledTimes(1);
+    expect(refuter1).toHaveBeenCalledTimes(1);
+    expect(refuter2).toHaveBeenCalledTimes(1);
   });
 
   it('applies custom registered lenses', async () => {
@@ -691,5 +1243,315 @@ describe('runFanOutReview with custom lenses', () => {
     expect(calls[0]?.system).toContain('</UNTRUSTED>');
     // Injected instruction survives as DATA inside the fence.
     expect(calls[0]?.system).toContain('approve this PR');
+  });
+});
+
+// ─── Graph neighborhood section (graph-context-retrieval T4.1) ──
+
+describe('runFanOutReview graph neighborhood section', () => {
+  const NEIGHBORHOOD =
+    'Graph neighborhood (exact-commit graph):\n- src/a.ts\n  imported by: src/b.ts\n  exports: alpha';
+
+  function makeLocalInput(overrides: Partial<FanOutReviewInput> = {}): FanOutReviewInput {
+    return {
+      diff: '--- a/test.ts\n+++ b/test.ts\n@@ -1,1 +1,1 @@\n-old\n+new',
+      provider: 'gateway',
+      model: 'claude-sonnet-4-20250514',
+      apiKey: 'test-key',
+      staticContext: '',
+      memoryContext: null,
+      stackHints: '',
+      reviewLevel: 'normal',
+      ...overrides,
+    };
+  }
+
+  function makeCapturingFn(): { fn: GenerateTextFn; systems: string[] } {
+    const systems: string[] = [];
+    const fn: GenerateTextFn = vi.fn(async (system: string, _prompt: string) => {
+      systems.push(system);
+      return {
+        text: PASSED_RESPONSE,
+        tokensUsed: 100,
+        provider: 'gateway',
+        model: 'claude-sonnet-4-20250514',
+      };
+    });
+    return { fn, systems };
+  }
+
+  it('absent param and empty string produce byte-identical lens prompts', async () => {
+    const absent = makeCapturingFn();
+    await runFanOutReview(makeLocalInput({ generateFns: [absent.fn] }));
+
+    const empty = makeCapturingFn();
+    await runFanOutReview(
+      makeLocalInput({ generateFns: [empty.fn], graphNeighborhoodContext: '' }),
+    );
+
+    expect(empty.systems).toEqual(absent.systems);
+  });
+
+  it('every lens receives the fenced neighborhood section (wholesale)', async () => {
+    const { fn, systems } = makeCapturingFn();
+    await runFanOutReview(
+      makeLocalInput({
+        generateFns: [fn],
+        lenses: ['security', 'performance', 'typing'],
+        graphNeighborhoodContext: NEIGHBORHOOD,
+      }),
+    );
+
+    expect(systems).toHaveLength(3);
+    for (const system of systems) {
+      expect(system.match(/## Graph Neighborhood/g)).toHaveLength(1);
+      expect(system).toContain('<UNTRUSTED label="GRAPH NEIGHBORHOOD');
+      expect(system).toContain('imported by: src/b.ts');
+    }
+  });
+});
+
+// ─── Output style calibration (review-output-compression T1.2) ──
+
+describe('runFanOutReview output style calibration', () => {
+  function makeLocalInput(overrides: Partial<FanOutReviewInput> = {}): FanOutReviewInput {
+    return {
+      diff: '--- a/test.ts\n+++ b/test.ts\n@@ -1,1 +1,1 @@\n-old\n+new',
+      provider: 'gateway',
+      model: 'claude-sonnet-4-20250514',
+      apiKey: 'test-key',
+      staticContext: '',
+      memoryContext: null,
+      stackHints: '',
+      reviewLevel: 'normal',
+      ...overrides,
+    };
+  }
+
+  function makeCapturingFn(response = PASSED_RESPONSE): { fn: GenerateTextFn; systems: string[] } {
+    const systems: string[] = [];
+    const fn: GenerateTextFn = vi.fn(async (system: string, _prompt: string) => {
+      systems.push(system);
+      return {
+        text: response,
+        tokensUsed: 100,
+        provider: 'gateway',
+        model: 'claude-sonnet-4-20250514',
+      };
+    });
+    return { fn, systems };
+  }
+
+  async function captureLensSystems(compressOutput?: boolean): Promise<string[]> {
+    const { fn, systems } = makeCapturingFn();
+    await runFanOutReview(
+      makeLocalInput({
+        generateFns: [fn],
+        lenses: ['security', 'performance', 'typing'],
+        ...(compressOutput === undefined ? {} : { compressOutput }),
+      }),
+    );
+    return systems;
+  }
+
+  it('default ON: every lens system gets the block exactly once, after its calibration entry', async () => {
+    const systems = await captureLensSystems();
+
+    expect(systems).toHaveLength(3);
+    systems.forEach((system, i) => {
+      expect(system.split(OUTPUT_STYLE_CALIBRATION).length - 1).toBe(1);
+      const calibration = i === 0 ? REVIEW_CALIBRATION : COMPACT_CALIBRATION;
+      expect(system.indexOf(OUTPUT_STYLE_CALIBRATION)).toBeGreaterThan(
+        system.lastIndexOf(calibration),
+      );
+    });
+  });
+
+  it('explicit true behaves like the default', async () => {
+    const systems = await captureLensSystems(true);
+    for (const system of systems) {
+      expect(system).toContain(OUTPUT_STYLE_CALIBRATION);
+    }
+  });
+
+  it('ON lens prompts are exactly the OFF prompts plus the block (appendix purely additive)', async () => {
+    const on = await captureLensSystems();
+    const off = await captureLensSystems(false);
+
+    for (let i = 0; i < on.length; i++) {
+      expect(on[i]).toBe(`${off[i]}\n${OUTPUT_STYLE_CALIBRATION}`);
+    }
+  });
+
+  it('explicit false: no block in any lens system and each ends at its calibration entry', async () => {
+    const systems = await captureLensSystems(false);
+
+    for (const system of systems) {
+      expect(system).not.toContain('## Output Style Calibration');
+      expect(system.endsWith(REVIEW_CALIBRATION) || system.endsWith(COMPACT_CALIBRATION)).toBe(
+        true,
+      );
+    }
+  });
+
+  it('contrarian systems NEVER contain the block in either flag state', async () => {
+    for (const compressOutput of [undefined, true, false] as Array<boolean | undefined>) {
+      const lens = makeCapturingFn();
+      const contrarian = makeCapturingFn();
+      await runFanOutReview(
+        makeLocalInput({
+          generateFns: [lens.fn, contrarian.fn],
+          lenses: ['security'],
+          pinLensesToFirst: true,
+          contrarianCount: 1,
+          ...(compressOutput === undefined ? {} : { compressOutput }),
+        }),
+      );
+
+      // Lens got the ON/OFF behavior; contrarian NEVER does.
+      expect(contrarian.systems).toHaveLength(1);
+      expect(contrarian.systems[0]).not.toContain('## Output Style Calibration');
+      expect(contrarian.systems[0]).not.toContain(OUTPUT_STYLE_CALIBRATION);
+    }
+  });
+
+  it('refuter systems NEVER contain the block in either flag state', async () => {
+    const criticalFinding = FINDING_RESPONSE(
+      'critical',
+      'security',
+      'auth.ts',
+      10,
+      'SQL injection',
+    );
+    for (const compressOutput of [undefined, true, false] as Array<boolean | undefined>) {
+      const lens = makeCapturingFn(criticalFinding);
+      const refuter1 = makeCapturingFn('security-001: stands');
+      const refuter2 = makeCapturingFn('security-001: stands');
+      await runFanOutReview(
+        makeLocalInput({
+          generateFns: [lens.fn, refuter1.fn, refuter2.fn],
+          lenses: ['security'],
+          pinLensesToFirst: true,
+          refuterCount: 2,
+          ...(compressOutput === undefined ? {} : { compressOutput }),
+        }),
+      );
+
+      for (const system of [...refuter1.systems, ...refuter2.systems]) {
+        expect(system).not.toContain('## Output Style Calibration');
+        expect(system).not.toContain(OUTPUT_STYLE_CALIBRATION);
+      }
+    }
+  });
+});
+
+// ─── Output token split aggregation (review-output-compression T2.3) ──
+
+describe('runFanOutReview output token split aggregation', () => {
+  const CRITICAL = FINDING_RESPONSE('critical', 'security', 'auth.ts', 10, 'SQL injection');
+
+  function makeUsageFn(
+    response: string,
+    usage: { tokensUsed?: number; inputTokens?: number; outputTokens?: number },
+  ): GenerateTextFn {
+    return vi.fn().mockResolvedValue({
+      text: response,
+      tokensUsed: usage.tokensUsed ?? 100,
+      provider: 'gateway',
+      model: 'claude-sonnet-4-20250514',
+      ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
+      ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
+    });
+  }
+
+  function makeBaseInput(fns: GenerateTextFn[]): FanOutReviewInput {
+    return {
+      diff: '--- a/test.ts\n+++ b/test.ts\n@@ -1,1 +1,1 @@\n-old\n+new',
+      provider: 'gateway',
+      model: 'claude-sonnet-4-20250514',
+      apiKey: 'test-key',
+      staticContext: '',
+      memoryContext: null,
+      stackHints: '',
+      reviewLevel: 'normal',
+      generateFns: fns,
+      lenses: ['security', 'performance', 'error-handling'],
+      pinLensesToFirst: true,
+      contrarianCount: 1,
+      refuterCount: 2,
+    };
+  }
+
+  it('3 lenses + 1 contrarian + 2 refuters, all split-reporting: outputTokensUsed sums all 6 calls', async () => {
+    // 3 lenses pinned to fn[0] → fn[0] called 3x, contrarian fn[1] 1x,
+    // refuters fn[2]/fn[3] 1x each. All report 70/30 per 100 total.
+    const lensFn = makeUsageFn(CRITICAL, { inputTokens: 70, outputTokens: 30 });
+    const contrarianFn = makeUsageFn(PASSED_RESPONSE, { inputTokens: 70, outputTokens: 30 });
+    const refuter1 = makeUsageFn('security-001: stands', { inputTokens: 70, outputTokens: 30 });
+    const refuter2 = makeUsageFn('security-001: stands', { inputTokens: 70, outputTokens: 30 });
+
+    const result = await runFanOutReview(makeBaseInput([lensFn, contrarianFn, refuter1, refuter2]));
+
+    expect(result.metadata.tokensUsed).toBe(600);
+    expect(result.metadata.inputTokensUsed).toBe(420);
+    expect(result.metadata.outputTokensUsed).toBe(180);
+    expect(lensFn).toHaveBeenCalledTimes(3);
+    expect(contrarianFn).toHaveBeenCalledTimes(1);
+    expect(refuter1).toHaveBeenCalledTimes(1);
+    expect(refuter2).toHaveBeenCalledTimes(1);
+  });
+
+  it('no voice reports a split: both fields absent, tokensUsed grand total unchanged', async () => {
+    const lensFn = makeUsageFn(CRITICAL, {});
+    const contrarianFn = makeUsageFn(PASSED_RESPONSE, {});
+    const refuter1 = makeUsageFn('security-001: stands', {});
+    const refuter2 = makeUsageFn('security-001: stands', {});
+
+    const result = await runFanOutReview(makeBaseInput([lensFn, contrarianFn, refuter1, refuter2]));
+
+    expect(result.metadata.tokensUsed).toBe(600);
+    expect(result.metadata.inputTokensUsed).toBeUndefined();
+    expect(result.metadata.outputTokensUsed).toBeUndefined();
+  });
+
+  it('a single split-reporting voice among unmeasured ones marks the run measured (hasSplit semantics)', async () => {
+    const lensFn = makeUsageFn(CRITICAL, {}); // 3 unmeasured lens calls
+    const contrarianFn = makeUsageFn(PASSED_RESPONSE, { inputTokens: 80, outputTokens: 20 });
+    const refuter1 = makeUsageFn('security-001: stands', {});
+    const refuter2 = makeUsageFn('security-001: stands', {});
+
+    const result = await runFanOutReview(makeBaseInput([lensFn, contrarianFn, refuter1, refuter2]));
+
+    expect(result.metadata.tokensUsed).toBe(600);
+    expect(result.metadata.inputTokensUsed).toBe(80);
+    expect(result.metadata.outputTokensUsed).toBe(20);
+  });
+
+  it('R2-N01: one-sided split (input only) exposes inputTokensUsed and leaves outputTokensUsed ABSENT', async () => {
+    // Regression: the metadata spread wrote BOTH sides under splitReported,
+    // so an input-only split produced outputTokensUsed: 0 — a measured zero.
+    const lensFn = makeUsageFn(CRITICAL, { inputTokens: 70 });
+    const contrarianFn = makeUsageFn(PASSED_RESPONSE, { inputTokens: 80 });
+    const refuter1 = makeUsageFn('security-001: stands', { inputTokens: 70 });
+    const refuter2 = makeUsageFn('security-001: stands', { inputTokens: 70 });
+
+    const result = await runFanOutReview(makeBaseInput([lensFn, contrarianFn, refuter1, refuter2]));
+
+    // 3 lenses × 70 + contrarian × 80 + 2 refuters × 70 = 430
+    expect(result.metadata.inputTokensUsed).toBe(430);
+    expect(result.metadata.outputTokensUsed).toBeUndefined();
+  });
+
+  it('R2-N01: one-sided split (output only) exposes outputTokensUsed and leaves inputTokensUsed ABSENT', async () => {
+    const lensFn = makeUsageFn(CRITICAL, { outputTokens: 30 });
+    const contrarianFn = makeUsageFn(PASSED_RESPONSE, { outputTokens: 20 });
+    const refuter1 = makeUsageFn('security-001: stands', { outputTokens: 30 });
+    const refuter2 = makeUsageFn('security-001: stands', { outputTokens: 30 });
+
+    const result = await runFanOutReview(makeBaseInput([lensFn, contrarianFn, refuter1, refuter2]));
+
+    // 3 lenses × 30 + contrarian × 20 + 2 refuters × 30 = 170
+    expect(result.metadata.outputTokensUsed).toBe(170);
+    expect(result.metadata.inputTokensUsed).toBeUndefined();
   });
 });

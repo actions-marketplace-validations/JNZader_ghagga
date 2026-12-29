@@ -10,18 +10,40 @@ import { parseUnifiedDiff } from './diff/parse.js';
 import {
   buildStatsBar,
   categorizeFiles,
+  demoteMarkdownHeadings,
+  formatBlastRadiusSection,
   formatFileCategorySummary,
   formatReviewComment,
+  formatSecurityCoverageSection,
   formatSemanticDiffSection,
+  formatUntestedHunksSection,
   SEVERITY_EMOJI,
   STATUS_EMOJI,
 } from './format.js';
+import { computeBlastRadius } from './graph/blast-radius.js';
+import { renderMermaidDiagram } from './graph/diagram.js';
+import { buildBlastRadiusDiagramSummary } from './graph/diagram-summary.js';
+import type { BlastRadiusDiagram, DependencyGraph, GraphNode } from './graph/schema.js';
+import { GRAPH_VERSION } from './graph/schema.js';
 import {
   type EntityChange,
   extractSemanticDiff,
   type SemanticDiff,
 } from './semantic-diff/index.js';
 import type { FindingSeverity, ReviewFinding, ReviewResult } from './types.js';
+
+/** Minimal graph node for the blast-radius diagram tests. */
+function makeGraphNode(overrides: Partial<GraphNode> = {}): GraphNode {
+  return {
+    hash: 'h',
+    language: 'typescript',
+    imports: [],
+    exports: [],
+    calls: [],
+    isTest: false,
+    ...overrides,
+  };
+}
 
 // ─── Helpers ────────────────────────────────────────────────────
 
@@ -63,11 +85,13 @@ function makeFinding(overrides: Partial<ReviewFinding> = {}): ReviewFinding {
 // ─── Exported Constants ─────────────────────────────────────────
 
 describe('STATUS_EMOJI', () => {
-  it('maps all four ReviewStatus values', () => {
+  it('maps all ReviewStatus values', () => {
     expect(STATUS_EMOJI.PASSED).toContain('PASSED');
     expect(STATUS_EMOJI.FAILED).toContain('FAILED');
     expect(STATUS_EMOJI.NEEDS_HUMAN_REVIEW).toContain('NEEDS_HUMAN_REVIEW');
     expect(STATUS_EMOJI.SKIPPED).toContain('SKIPPED');
+    expect(STATUS_EMOJI.PARTIAL).toContain('PARTIAL');
+    expect(STATUS_EMOJI.INCONCLUSIVE).toContain('INCONCLUSIVE');
   });
 });
 
@@ -170,6 +194,7 @@ describe('formatReviewComment', () => {
     // Findings content
     expect(output).toContain('src/auth.ts:10');
     expect(output).toContain('SQL injection');
+    expect(output).toMatch(/`id:[0-9a-f]{12}`/);
     expect(output).toContain('Dockerfile:5');
     expect(output).toContain('Outdated base image');
     expect(output).toContain('src/utils.ts:20');
@@ -1099,6 +1124,148 @@ describe('formatReviewComment — "What changed" section', () => {
 
   // ── R-render: byte-identical when no section renders ──
 
+  it('renders untested production hunks when the report is present', () => {
+    const result = makeResult({
+      untestedHunks: {
+        hunks: [
+          {
+            file: 'src/auth.ts',
+            header: '@@ -1,2 +1,3 @@',
+            oldStart: 1,
+            newStart: 1,
+            added: 1,
+            removed: 0,
+          },
+        ],
+        files: ['src/auth.ts'],
+        testFilesChanged: [],
+      },
+    });
+    const out = formatReviewComment(result);
+    expect(out).toContain('### Untested production hunks (1)');
+    expect(out).toContain('`src/auth.ts:1`');
+    expect(out).toContain('1 production file changed without a corresponding test update.');
+  });
+
+  it('keeps a blank line between What changed and Untested production hunks', () => {
+    const result = makeResult({
+      semanticDiff: makeSemanticDiff([makeChange({ kind: 'function_added', name: 'foo' })]),
+      untestedHunks: {
+        hunks: [
+          {
+            file: 'src/auth.ts',
+            header: '@@ -1,2 +1,3 @@',
+            oldStart: 1,
+            newStart: 1,
+            added: 1,
+            removed: 0,
+          },
+        ],
+        files: ['src/auth.ts'],
+        testFilesChanged: [],
+      },
+    });
+    const out = formatReviewComment(result);
+    expect(out).toContain('</details>\n\n### Untested production hunks (1)');
+    expect(out).not.toContain('</details>\n### Untested production hunks');
+  });
+
+  it('is byte-identical when untestedHunks is undefined vs empty', () => {
+    const base = makeResult({ summary: 'identical', findings: [makeFinding()] });
+    const withEmpty = formatReviewComment({
+      ...base,
+      untestedHunks: { hunks: [], files: [], testFilesChanged: [] },
+    });
+    expect(withEmpty).toBe(formatReviewComment(base));
+    expect(formatUntestedHunksSection(undefined)).toBe('');
+  });
+
+  it('renders full security coverage when every applicable class was evaluated', () => {
+    const result = makeResult({
+      securityCoverage: {
+        applicable: true,
+        evaluated: ['authz', 'jwt'],
+        notApplicable: ['csrf', 'race'],
+        omitted: [],
+        classes: [
+          { type: 'authz', status: 'evaluated', via: ['lens'] },
+          { type: 'jwt', status: 'evaluated', via: ['lens', 'static'] },
+          { type: 'csrf', status: 'not-applicable', via: [] },
+          { type: 'race', status: 'not-applicable', via: [] },
+        ],
+      },
+    });
+    const out = formatReviewComment(result);
+    expect(out).toContain('### Security coverage (2/2 applicable classes evaluated)');
+    expect(out).toContain('Evaluated: `authz` (lens), `jwt` (lens, static)');
+    expect(out).toContain('Not applicable: `csrf`, `race`');
+    expect(out).not.toContain('Omitted:');
+  });
+
+  it('renders partial security coverage when some applicable classes were omitted', () => {
+    const section = formatSecurityCoverageSection({
+      applicable: true,
+      evaluated: ['jwt'],
+      notApplicable: ['csrf'],
+      omitted: [{ type: 'authz', reason: 'budget' }],
+      classes: [
+        { type: 'authz', status: 'omitted', via: [], reason: 'budget' },
+        { type: 'jwt', status: 'evaluated', via: ['static'] },
+        { type: 'csrf', status: 'not-applicable', via: [] },
+      ],
+    });
+    expect(section).toContain('### Security coverage (1/2 applicable classes evaluated)');
+    expect(section).toContain('Evaluated: `jwt` (static)');
+    expect(section).toContain('Omitted: `authz` (token budget)');
+  });
+
+  it('omits the security coverage section when no classes apply', () => {
+    const base = makeResult({ summary: 'identical', findings: [makeFinding()] });
+    const withIdle = formatReviewComment({
+      ...base,
+      securityCoverage: {
+        applicable: false,
+        evaluated: [],
+        notApplicable: ['authz', 'jwt'],
+        omitted: [],
+        classes: [
+          { type: 'authz', status: 'not-applicable', via: [] },
+          { type: 'jwt', status: 'not-applicable', via: [] },
+        ],
+      },
+    });
+    expect(withIdle).toBe(formatReviewComment(base));
+    expect(formatSecurityCoverageSection(undefined)).toBe('');
+    expect(
+      formatSecurityCoverageSection({
+        applicable: false,
+        evaluated: [],
+        notApplicable: ['authz'],
+        omitted: [],
+        classes: [{ type: 'authz', status: 'not-applicable', via: [] }],
+      }),
+    ).toBe('');
+  });
+
+  it('sanitizes attacker-controlled paths in the untested-hunks section', () => {
+    const section = formatUntestedHunksSection({
+      hunks: [
+        {
+          file: 'src/evil`inject.ts',
+          header: '@@ -1 +1 @@',
+          oldStart: 1,
+          newStart: 1,
+          added: 1,
+          removed: 0,
+        },
+      ],
+      files: ['src/evil`inject.ts'],
+      testFilesChanged: [],
+    });
+    expect(section).toContain('`src/evilinject.ts:1`');
+    expect(section).not.toContain('evil`inject');
+  });
+
   it('is byte-identical when semanticDiff is undefined vs absent (no section)', () => {
     const base = makeResult({ summary: 'identical', findings: [makeFinding()] });
     const withUndefined = formatReviewComment({ ...base, semanticDiff: undefined });
@@ -1205,5 +1372,741 @@ describe('formatSemanticDiffSection — extractSemanticDiff end-to-end', () => {
     expect(section).not.toContain('ignored'); // .md gated out
     expect(section.match(/<details>/g) ?? []).toHaveLength(1);
     expect(section.match(/<\/details>/g) ?? []).toHaveLength(1);
+  });
+});
+
+// ─── Blast Radius section (blast-radius-diagram S7–S11) ────────
+
+describe('formatBlastRadiusSection + formatReviewComment — blast-radius diagram', () => {
+  /** 5 nodes (3 changed + 2 dependent), 4 edges — built by the real renderer. */
+  function makeDiagram(
+    metaOverrides: Partial<BlastRadiusDiagram['meta']> = {},
+  ): BlastRadiusDiagram {
+    return renderMermaidDiagram(
+      [
+        { path: 'src/a.ts', role: 'changed' },
+        { path: 'src/b.ts', role: 'changed' },
+        { path: 'src/c.ts', role: 'changed' },
+        { path: 'lib/u.ts', role: 'dependent' },
+        { path: 'lib/v.ts', role: 'dependent' },
+      ],
+      [
+        { from: 'src/a.ts', to: 'lib/u.ts' },
+        { from: 'src/b.ts', to: 'lib/u.ts' },
+        { from: 'src/b.ts', to: 'lib/v.ts' },
+        { from: 'src/c.ts', to: 'lib/v.ts' },
+      ],
+      { stale: false, exceededCap: false, ...metaOverrides },
+    );
+  }
+
+  function makeResultWithDiagram(
+    diagram: BlastRadiusDiagram | undefined,
+    countsOnly = false,
+  ): ReviewResult {
+    return makeResult({
+      metadata: {
+        mode: 'simple',
+        provider: 'gateway',
+        model: 'claude-sonnet-4-20250514',
+        tokensUsed: 1000,
+        executionTimeMs: 2000,
+        toolsRun: [],
+        toolsSkipped: [],
+        ...(countsOnly
+          ? {
+              blastRadius: {
+                enabled: true,
+                graphAvailable: true,
+                totalFiles: 5,
+                blastRadiusFiles: 5,
+              },
+            }
+          : {
+              blastRadius: {
+                enabled: true,
+                graphAvailable: true,
+                totalFiles: 5,
+                blastRadiusFiles: 5,
+                ...(diagram ? { diagram } : {}),
+              },
+            }),
+      },
+    });
+  }
+
+  it('S7: renders exactly one section with one mermaid fence declaring 5 nodes and 4 edges', () => {
+    const diagram = makeDiagram();
+    const comment = formatReviewComment(makeResultWithDiagram(diagram), {
+      fileList: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'lib/u.ts', 'lib/v.ts'],
+    });
+
+    expect(comment.match(/### Blast Radius/g)).toHaveLength(1);
+    expect(comment.match(/```mermaid/g)).toHaveLength(1);
+
+    const fence = comment.split('```mermaid\n')[1]?.split('\n```')[0] ?? '';
+    // 5 declared nodes n0..n4 with double-quoted labels, 4 edges.
+    const nodeDecls = fence.split('\n').filter((l) => /n\d+\["/.test(l));
+    expect(nodeDecls).toHaveLength(5);
+    expect(nodeDecls.every((l) => /n\d+\["[^"]*"\]/.test(l))).toBe(true);
+    expect(fence.split('\n').filter((l) => l.includes('-->'))).toHaveLength(4);
+    // The fence wraps diagram.mermaid UNMODIFIED.
+    expect(fence).toBe(diagram.mermaid);
+  });
+
+  it('S7: section positioned immediately after Summary, before What-changed/Findings (Fix 2)', () => {
+    const base = makeResultWithDiagram(makeDiagram());
+    const result: ReviewResult = {
+      ...base,
+      findings: [makeFinding({ message: 'a finding' })],
+      semanticDiff: makeSemanticDiff([makeChange({ kind: 'function_added', name: 'foo' })]),
+    };
+    const comment = formatReviewComment(result, { fileList: ['src/a.ts', 'src/b.ts'] });
+    const idxSummary = comment.indexOf('### Summary');
+    const idxBlast = comment.indexOf('### Blast Radius');
+    const idxWhatChanged = comment.indexOf('🧬 What changed');
+    const idxFindings = comment.indexOf('### Findings');
+    const idxFiles = comment.indexOf('### Files Changed');
+    const idxFooter = comment.indexOf('📊'); // cost footer marker
+    expect(idxSummary).toBeGreaterThan(-1);
+    expect(idxBlast).toBeGreaterThan(-1);
+    // Immediately after Summary: nothing renders between the summary text
+    // and the diagram heading.
+    expect(idxBlast).toBeGreaterThan(idxSummary);
+    // And ahead of everything else it used to trail.
+    expect(idxWhatChanged).toBeGreaterThan(idxBlast);
+    expect(idxFindings).toBeGreaterThan(idxBlast);
+    expect(idxFiles).toBeGreaterThan(idxBlast);
+    expect(idxFooter).toBeGreaterThan(idxBlast);
+  });
+
+  it('S8: counts-only blastRadius metadata → no section, byte-identical to no-metadata output', () => {
+    const withCountsOnly = formatReviewComment(makeResultWithDiagram(undefined, true));
+    const withoutMetadata = formatReviewComment(makeResult());
+    expect(withCountsOnly).not.toContain('### Blast Radius');
+    expect(withCountsOnly).not.toContain('```mermaid');
+    // Zero bytes contributed: counts-only metadata changes nothing.
+    expect(withCountsOnly).toBe(withoutMetadata);
+  });
+
+  it('S8: absent diagram key on metadata → no section either', () => {
+    const comment = formatReviewComment(makeResultWithDiagram(undefined));
+    expect(comment).not.toContain('### Blast Radius');
+    expect(comment).not.toContain('```mermaid');
+  });
+
+  it('S9: injection vectors neutralized end-to-end through the real builder + formatter', () => {
+    const graph: DependencyGraph = {
+      version: GRAPH_VERSION,
+      rootDir: '.',
+      nodes: {
+        'evil"label.ts': makeGraphNode(),
+        'a-->b.ts': makeGraphNode({ imports: ['evil"label.ts'] }),
+        '<img src=x>.ts': makeGraphNode(),
+        'head\ner.ts': makeGraphNode({ imports: ['<img src=x>.ts'] }),
+      },
+    };
+    const blastResult = computeBlastRadius(graph, [
+      'evil"label.ts',
+      'a-->b.ts',
+      '<img src=x>.ts',
+      'head\ner.ts',
+    ]);
+    const diagram = buildBlastRadiusDiagramSummary(graph, blastResult, false);
+    expect(diagram).toBeDefined();
+
+    const comment = formatReviewComment(makeResultWithDiagram(diagram!));
+    const fence = comment.split('```mermaid\n')[1]?.split('\n```')[0] ?? '';
+    const labelLines = fence.split('\n').filter((l) => /n\d+\["/.test(l));
+    expect(labelLines.length).toBeGreaterThanOrEqual(4);
+    for (const line of labelLines) {
+      // Single line, double-quoted, allowlist-only label.
+      expect(line).toMatch(/^ {4}n\d+\["[A-Za-z0-9._/+ -…]*"\]$/);
+    }
+    // No HTML anywhere in the fence (classDefs/edges/ids never carry one).
+    expect(fence).not.toContain('<');
+    // Only the template's own edge lines may carry `-->`.
+    const arrowLines = fence.split('\n').filter((l) => l.includes('-->'));
+    expect(arrowLines.every((l) => /^ {2}n\d+ --> n\d+$/.test(l))).toBe(true);
+    // The block stays structurally renderable: one header, balanced fences.
+    expect(fence.startsWith('flowchart LR')).toBe(true);
+  });
+
+  it('S10: 25-of-40 truncation renders at most 25 nodes and a `+15 more` indicator', () => {
+    // 40 nodes (25 kept + 15 omitted in `d2`), node-truncation meta.
+    const nodes = Array.from({ length: 40 }, (_, i) => ({
+      path: `d${Math.floor(i / 10)}/f${i}.ts`,
+      role: (i < 3 ? 'changed' : 'dependent') as 'changed' | 'dependent',
+    }));
+    const diagram = renderMermaidDiagram(nodes, [], {
+      stale: false,
+      exceededCap: false,
+    });
+    expect(diagram.nodes).toHaveLength(25);
+    expect(diagram.meta.truncated).toBe(true);
+
+    const comment = formatReviewComment(makeResultWithDiagram(diagram));
+    const fence = comment.split('```mermaid\n')[1]?.split('\n```')[0] ?? '';
+    expect(fence.split('\n').filter((l) => /n\d+\["/.test(l))).toHaveLength(25);
+    expect(comment).toContain('+15 more');
+    // Truncated file names never appear in the section.
+    const blastSection = comment.slice(
+      comment.indexOf('### Blast Radius'),
+      comment.indexOf('**Cost:**'),
+    );
+    expect(blastSection).not.toContain('d2/f25.ts');
+    expect(blastSection).not.toContain('d2/f39.ts');
+  });
+
+  it('S11: stale + exceededCap flags both render in the legend, none dropped', () => {
+    const diagram = makeDiagram({ stale: true, exceededCap: true });
+    const comment = formatReviewComment(makeResultWithDiagram(diagram));
+    expect(comment).toContain('older than 7 days');
+    expect(comment).toContain('exceeded the file cap');
+  });
+
+  it('edge-only truncation renders the edge-cap legend note', () => {
+    const diagram = makeDiagram();
+    diagram.meta.truncated = true; // synthetic: edges cut, no node omission
+    const comment = formatReviewComment(makeResultWithDiagram(diagram));
+    expect(comment).toContain('Some edges not shown');
+    expect(comment).not.toContain('more files not shown');
+  });
+
+  it('formatBlastRadiusSection returns empty string for absent/unpopulated input', () => {
+    expect(formatBlastRadiusSection(undefined)).toBe('');
+    expect(formatBlastRadiusSection({ ...makeDiagram(), mermaid: '' })).toBe('');
+    expect(formatBlastRadiusSection({ ...makeDiagram(), nodes: [] })).toBe('');
+  });
+});
+
+// ─── Findings collapse + cap (comment-format-signal Fix 1) ──────
+
+describe('formatReviewComment — findings collapse (>10 findings)', () => {
+  /** 12 semgrep findings: 2 critical, 5 high, 3 medium, 2 info (all same tool). */
+  function makeManyFindings(): ReviewFinding[] {
+    const severities = [
+      'critical',
+      'high',
+      'high',
+      'medium',
+      'critical',
+      'high',
+      'medium',
+      'info',
+      'high',
+      'medium',
+      'info',
+      'high',
+    ] as const;
+    return severities.map((severity, i) =>
+      makeFinding({
+        severity,
+        source: 'semgrep',
+        file: `src/f${i}.ts`,
+        line: i + 1,
+        message: `row ${i} (${severity})`,
+      }),
+    );
+  }
+
+  it('shows the top 10 by severity as the visible table and collapses the rest', () => {
+    const result = makeResult({ findings: makeManyFindings() });
+    const output = formatReviewComment(result);
+
+    expect(output).toContain('### Findings (12)');
+
+    // Visible merged table carries a Source column (per-tool headers no
+    // longer sit above every row).
+    expect(output).toContain('**🎯 Top 10 findings (by severity)**');
+    expect(output).toContain('| Severity | Source | Category | File | Message |');
+
+    // Exactly one details block with the exact remaining count (12 − 10).
+    expect(output.match(/<details>/g) ?? []).toHaveLength(1);
+    expect(output).toContain('<summary>📊 +2 more findings (all severities)</summary>');
+
+    // The visible table (before <details>) holds exactly 10 data rows: the
+    // 2 critical + 5 high + 3 medium findings. The 2 info rows appear only
+    // inside the collapsed block.
+    const [visiblePart, collapsedPart] = output.split('<details>');
+    const visibleRows = visiblePart
+      .split('\n')
+      .filter(
+        (l) =>
+          l.startsWith('| 🟡') ||
+          l.startsWith('| 🔴') ||
+          l.startsWith('| 🟠') ||
+          l.startsWith('| 🟢') ||
+          l.startsWith('| 🟣'),
+      );
+    expect(visibleRows).toHaveLength(10);
+    expect(visiblePart).toContain('row 0 (critical)');
+    expect(visiblePart).toContain('row 9 (medium)');
+    expect(visiblePart).not.toContain('row 7 (info)');
+    expect(visiblePart).not.toContain('row 10 (info)');
+
+    // The collapsed block keeps today's per-tool grouping format.
+    expect(collapsedPart).toContain('**🔧 Semgrep (2)**');
+    expect(collapsedPart).toContain('| Severity | Category | File | Message |');
+    expect(collapsedPart).toContain('row 7 (info)');
+    expect(collapsedPart).toContain('row 10 (info)');
+
+    // The block closes after the tables.
+    expect(output).toContain('</details>');
+  });
+
+  it('orders the visible table critical > high > medium > low > info across tools', () => {
+    const findings = [
+      makeFinding({ severity: 'low', source: 'cpd', message: 'cpd low' }),
+      makeFinding({ severity: 'info', source: 'trivy', message: 'trivy info' }),
+      makeFinding({ severity: 'high', source: 'semgrep', message: 'semgrep high' }),
+      makeFinding({ severity: 'medium', source: 'ai', message: 'ai medium' }),
+      makeFinding({ severity: 'critical', source: 'semgrep', message: 'semgrep critical' }),
+      ...Array.from({ length: 6 }, (_, i) =>
+        makeFinding({
+          severity: 'low',
+          source: 'cpd',
+          file: `src/x${i}.ts`,
+          message: `cpd low ${i}`,
+        }),
+      ),
+      makeFinding({ severity: 'medium', source: 'semgrep', message: 'semgrep medium' }),
+      // 12th finding — the lowest-ranked one collapses.
+      makeFinding({ severity: 'low', source: 'cpd', message: 'cpd low collapse me' }),
+    ];
+    const output = formatReviewComment(makeResult({ findings }));
+    const visiblePart = output.split('<details>')[0];
+    const rows = visiblePart
+      .split('\n')
+      .filter(
+        (l) =>
+          l.startsWith('| 🔴') ||
+          l.startsWith('| 🟠') ||
+          l.startsWith('| 🟡') ||
+          l.startsWith('| 🟢') ||
+          l.startsWith('| 🟣'),
+      );
+
+    expect(rows).toHaveLength(10);
+    // Severity order: the single critical first, then the high, then the two
+    // mediums, then lows. Ties keep input order (stable sort).
+    expect(rows[0]).toContain('semgrep critical');
+    expect(rows[1]).toContain('semgrep high');
+    expect(rows[2]).toContain('ai medium');
+    expect(rows[3]).toContain('semgrep medium');
+    expect(rows.slice(4).every((r) => r.includes('low'))).toBe(true);
+    // The lowest-ranked ties collapse (13 findings → 10 visible, +3 more).
+    expect(visiblePart).not.toContain('cpd low collapse me');
+    expect(output).toContain('<summary>📊 +3 more findings (all severities)</summary>');
+  });
+
+  it('is deterministic: same input renders byte-identical comments', () => {
+    const result = makeResult({ findings: makeManyFindings() });
+    expect(formatReviewComment(result)).toBe(formatReviewComment(result));
+  });
+
+  // ── ≤10 byte-identity (Fix 1 hard rule) ──
+
+  it('renders EXACTLY the pre-Fix-1 per-tool output for 10 findings (byte-identical)', () => {
+    // Golden captured from main's formatter for this exact input: grouped
+    // per tool (Semgrep → Trivy → PMD/CPD → AI Review), no details block,
+    // no Source column. Any byte introduced by the collapse path fails this.
+    let n = 0;
+    const f = (severity: string, source: string, file: string): ReviewFinding => {
+      n++;
+      return makeFinding({
+        severity: severity as ReviewFinding['severity'],
+        source: source as ReviewFinding['source'],
+        file,
+        line: n,
+        category: 'cat',
+        message: `finding ${n} (${severity}/${source})`,
+      });
+    };
+    const result = makeResult({
+      status: 'FAILED',
+      summary: 'Ten findings.',
+      findings: [
+        f('critical', 'semgrep', 'src/a.ts'),
+        f('high', 'semgrep', 'src/b.ts'),
+        f('low', 'semgrep', 'src/c.ts'),
+        f('medium', 'trivy', 'Dockerfile'),
+        f('info', 'trivy', 'Dockerfile'),
+        f('low', 'cpd', 'src/d.ts'),
+        f('low', 'cpd', 'src/e.ts'),
+        f('high', 'ai', 'src/f.ts'),
+        f('medium', 'ai', 'src/g.ts'),
+        f('medium', 'ai', 'src/h.ts'),
+      ],
+      metadata: {
+        mode: 'standard',
+        provider: 'gateway',
+        model: 'gpt-4o',
+        tokensUsed: 5000,
+        executionTimeMs: 1000,
+        toolsRun: ['semgrep', 'trivy', 'cpd'],
+        toolsSkipped: [],
+      },
+    });
+
+    expect(formatReviewComment(result)).toBe(`<!-- ghagga-review -->
+## 🤖 GHAGGA Code Review
+
+**Status:** ❌ FAILED
+**Mode:** standard | **Model:** gpt-4o | **Time:** 1.0s
+
+### Summary
+Ten findings.
+
+### Findings (10)
+
+**🔧 Semgrep (3)**
+| Severity | Category | File | Message |
+|----------|----------|------|----------|
+| 🔴 critical | cat | src/a.ts:1 | finding 1 (critical/semgrep) \`id:a2daf1d950d3\` |
+| 🟠 high | cat | src/b.ts:2 | finding 2 (high/semgrep) \`id:3a704d6c6771\` |
+| 🟢 low | cat | src/c.ts:3 | finding 3 (low/semgrep) \`id:d86cda7fd098\` |
+
+**🔧 Trivy (2)**
+| Severity | Category | File | Message |
+|----------|----------|------|----------|
+| 🟡 medium | cat | Dockerfile:4 | finding 4 (medium/trivy) \`id:126931fff249\` |
+| 🟣 info | cat | Dockerfile:5 | finding 5 (info/trivy) \`id:e96fdba1988f\` |
+
+**🔧 PMD/CPD (2)**
+| Severity | Category | File | Message |
+|----------|----------|------|----------|
+| 🟢 low | cat | src/d.ts:6 | finding 6 (low/cpd) \`id:0e9744e862d5\` |
+| 🟢 low | cat | src/e.ts:7 | finding 7 (low/cpd) \`id:aa8fb44b6537\` |
+
+**🤖 AI Review (3)**
+| Severity | Category | File | Message |
+|----------|----------|------|----------|
+| 🟠 high | cat | src/f.ts:8 | finding 8 (high/ai) \`id:78939aa289c4\` |
+| 🟡 medium | cat | src/g.ts:9 | finding 9 (medium/ai) \`id:395dde6c5ad5\` |
+| 🟡 medium | cat | src/h.ts:10 | finding 10 (medium/ai) \`id:7630cb57f51e\` |
+
+### Static Analysis
+✅ Tools run: semgrep, trivy, cpd
+
+
+<sub>📊 5K tokens (in 4K / out 2K, estimated 70/30) · $0.0238 · \`gpt-4o\`</sub>
+---
+*Powered by [GHAGGA](https://github.com/JNZader/ghagga) — AI Code Review*`);
+  });
+
+  it('is byte-identical to main when every Fix 1-4 trigger is absent (no collapse, no diagram, no summary headings, unmeasured footer)', () => {
+    // Hard-rule pin: features absent → the comment is byte-identical to the
+    // pre-change formatter. Golden captured from main for this input.
+    const result = makeResult({
+      status: 'NEEDS_HUMAN_REVIEW',
+      summary: 'Found one potential issue in the diff.',
+      findings: [
+        makeFinding({
+          severity: 'medium',
+          category: 'best-practice',
+          file: 'src/app.ts',
+          line: 1,
+          message: 'Avoid console.log in production code.',
+        }),
+      ],
+      metadata: {
+        mode: 'simple',
+        provider: 'gateway',
+        model: 'claude-sonnet-4',
+        tokensUsed: 13000,
+        executionTimeMs: 4200,
+        toolsRun: [],
+        toolsSkipped: [],
+      },
+    });
+
+    expect(
+      formatReviewComment(result, {
+        fileStats: { additions: 1, deletions: 0 },
+        fileList: ['src/app.ts'],
+        prAuthor: 'octocat',
+      }),
+    ).toBe(`<!-- ghagga-review -->
+## 🤖 GHAGGA Code Review
+
+**Status:** ⚠️ NEEDS_HUMAN_REVIEW
+**Mode:** simple | **Model:** claude-sonnet-4 | **Time:** 4.2s
+🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 +1 / -0 (net +1)
+
+### Summary
+Found one potential issue in the diff.
+
+### Findings (1)
+
+**🤖 AI Review (1)**
+| Severity | Category | File | Message |
+|----------|----------|------|----------|
+| 🟡 medium | best-practice | src/app.ts:1 | Avoid console.log in production code. \`id:a55844ef6bd3\` |
+
+### Files Changed (1)
+🔧 **Core**: \`app.ts\`
+
+
+<sub>📊 13K tokens (in 9K / out 4K, estimated 70/30) · $0.0858 · \`claude-sonnet-4\`</sub>
+---
+*Powered by [GHAGGA](https://github.com/JNZader/ghagga) — AI Code Review* — @octocat`);
+  });
+});
+
+// ─── Cost footer measured split for gap voices (review-output-compression T2.4) ──
+
+describe('formatReviewComment cost footer — gap voices', () => {
+  it('simple/diagnostic/fan-out results carrying outputTokensUsed render the measured split', () => {
+    for (const mode of ['simple', 'diagnostic', 'fan-out'] as const) {
+      const result = makeResult({
+        metadata: {
+          mode,
+          provider: 'cli-bridge',
+          model: 'claude-sonnet-4-20250514',
+          tokensUsed: 10_000,
+          inputTokensUsed: 7_000,
+          outputTokensUsed: 3_000,
+          executionTimeMs: 1000,
+          toolsRun: [],
+          toolsSkipped: [],
+        },
+      });
+      const output = formatReviewComment(result);
+      expect(output).toContain('in 7K / out 3K');
+      expect(output).not.toContain('estimated 70/30');
+      expect(output).not.toContain('~');
+    }
+  });
+
+  it('gateway gap-voice result (no split metadata) keeps the heuristic with estimated labeling', () => {
+    const result = makeResult({
+      metadata: {
+        mode: 'simple',
+        provider: 'gateway',
+        model: 'claude-sonnet-4-20250514',
+        tokensUsed: 10_000,
+        executionTimeMs: 1000,
+        toolsRun: [],
+        toolsSkipped: [],
+      },
+    });
+    const output = formatReviewComment(result);
+    expect(output).toContain('in 7K / out 3K, estimated 70/30');
+  });
+});
+
+// ─── AI summary heading demotion (comment-format-signal Fix 3) ──
+
+describe('demoteMarkdownHeadings', () => {
+  // 4R REL-001: this test was deleted by a T2.4 collateral hunk — restored.
+  // It pins the exact PR #479 defect (## inside ### Summary nesting wrong).
+  it('demotes ## to ### (the PR #479 defect)', () => {
+    expect(demoteMarkdownHeadings('## Review Findings\n\nAll good.')).toBe(
+      '### Review Findings\n\nAll good.',
+    );
+  });
+
+  it('demotes # to ##', () => {
+    expect(demoteMarkdownHeadings('# Title\nbody')).toBe('## Title\nbody');
+  });
+
+  it('demotes ### to ####', () => {
+    expect(demoteMarkdownHeadings('### Details\nbody')).toBe('#### Details\nbody');
+  });
+
+  it('caps at ####: h4/h5/h6 headings stay unchanged', () => {
+    expect(demoteMarkdownHeadings('#### stays\n##### deeper\n###### deepest')).toBe(
+      '#### stays\n##### deeper\n###### deepest',
+    );
+  });
+
+  it('leaves heading-free text unchanged', () => {
+    expect(demoteMarkdownHeadings('plain text\n\n- bullet\n| a | b |')).toBe(
+      'plain text\n\n- bullet\n| a | b |',
+    );
+  });
+
+  it('returns empty/whitespace strings unchanged', () => {
+    expect(demoteMarkdownHeadings('')).toBe('');
+    expect(demoteMarkdownHeadings('   ')).toBe('   ');
+  });
+
+  it('does not treat "#nospace" or hash runs without a space as headings', () => {
+    expect(demoteMarkdownHeadings('#5 issue ref\n#nospace')).toBe('#5 issue ref\n#nospace');
+  });
+
+  it('demotes indented headings (up to 3 spaces) preserving the indent', () => {
+    expect(demoteMarkdownHeadings('  ## indented')).toBe('  ### indented');
+    // 4+ spaces is an indented code block, not a heading — untouched.
+    expect(demoteMarkdownHeadings('    ## code block')).toBe('    ## code block');
+  });
+
+  it('does NOT demote heading-like text inside code fences', () => {
+    const text = '## before\n```bash\n## not a heading\n# comment\n```\n## after';
+    expect(demoteMarkdownHeadings(text)).toBe(
+      '### before\n```bash\n## not a heading\n# comment\n```\n### after',
+    );
+  });
+
+  it('handles tilde fences and does not let a ``` line close a ~~~ fence', () => {
+    const text = '~~~\n## inside tilde fence\n```\nstill inside\n~~~\n## after';
+    expect(demoteMarkdownHeadings(text)).toBe(
+      '~~~\n## inside tilde fence\n```\nstill inside\n~~~\n### after',
+    );
+  });
+
+  it('treats an unclosed fence as protecting the remainder (no demotion after it)', () => {
+    expect(demoteMarkdownHeadings('```\n## stays literal')).toBe('```\n## stays literal');
+  });
+
+  it('does not demote an h1 empty heading into h0 (bare # becomes ##)', () => {
+    expect(demoteMarkdownHeadings('#')).toBe('##');
+  });
+});
+
+describe('formatReviewComment — summary heading demotion (Fix 3)', () => {
+  it('nests a ## summary heading as ### under the comment’s ### Summary section', () => {
+    const result = makeResult({
+      summary: '## Review Findings\n\nNo critical issues.',
+    });
+    const output = formatReviewComment(result);
+    expect(output).toContain('### Summary\n### Review Findings\n\nNo critical issues.');
+    // The h2 that used to escape the section is gone.
+    expect(output).not.toContain('\n## Review Findings');
+  });
+
+  it('is byte-identical for a heading-free summary (no demotion side effects)', () => {
+    const plain = formatReviewComment(makeResult({ summary: 'Plain summary. No headings.' }));
+    expect(plain).toContain('### Summary\nPlain summary. No headings.\n');
+    // Deterministic: same input, same bytes.
+    expect(formatReviewComment(makeResult({ summary: 'Plain summary. No headings.' }))).toBe(plain);
+  });
+
+  it('demotes after sanitization without breaking on sanitized content', () => {
+    const result = makeResult({
+      summary: '## Verdict <script>@user\n\nSee `## not a fence` inline.',
+    });
+    const output = formatReviewComment(result);
+    // Heading demoted; < escaped; mention neutralized (zero-width space
+    // after @ — match only up to the @).
+    expect(output).toContain('### Verdict &lt;script>@');
+    // Inline code span content is NOT a heading — untouched.
+    expect(output).toContain('`## not a fence`');
+  });
+});
+
+describe('formatReviewComment — reachability and exploitability columns', () => {
+  it('adds the columns for a security-lens finding and leaves other reviews unchanged', () => {
+    const plain = formatReviewComment(
+      makeResult({
+        findings: [makeFinding({ severity: 'high', message: 'No axes' })],
+      }),
+    );
+    expect(plain).not.toContain('Reachability');
+    expect(plain).toContain('| Severity | Category | File | Message |');
+
+    const classified = formatReviewComment(
+      makeResult({
+        findings: [
+          makeFinding({
+            severity: 'critical',
+            category: 'security',
+            file: 'src/auth.ts',
+            line: 12,
+            message: 'SQL injection',
+            reachability: 'external',
+            lensExploitability: 'trivial',
+          }),
+        ],
+      }),
+    );
+    expect(classified).toContain(
+      '| Severity | Category | Reachability | Exploitability | File | Message |',
+    );
+    expect(classified).toContain('| external | trivial |');
+  });
+
+  it('reuses the Trivy exploitability label when the security-lens axis is absent', () => {
+    const output = formatReviewComment(
+      makeResult({
+        findings: [
+          makeFinding({
+            severity: 'high',
+            category: 'dependency-vulnerability',
+            file: 'package-lock.json',
+            line: 4,
+            message: 'CVE-2024-0001 in lodash',
+            source: 'trivy',
+            exploitability: 'not-exploitable',
+          }),
+        ],
+      }),
+    );
+    expect(output).toContain('| — | not-exploitable |');
+    expect(output).not.toContain('trivial');
+  });
+});
+
+describe('formatReviewComment — refuted findings', () => {
+  it('moves refuted findings into a collapsed block with the reason', () => {
+    const output = formatReviewComment(
+      makeResult({
+        findings: [
+          makeFinding({ severity: 'high', file: 'src/open.ts', line: 2, message: 'Still open' }),
+          makeFinding({
+            severity: 'critical',
+            file: 'src/old.ts',
+            line: 9,
+            message: 'Already handled',
+            ledgerStatus: 'refuted',
+            refuteReason: 'mitigated',
+          }),
+        ],
+      }),
+    );
+    expect(output).toContain('### Findings (1)');
+    expect(output).toContain('Still open');
+    expect(output).not.toContain('| 🔴 critical | security | src/old.ts:9 |');
+    expect(output).toContain('<summary>Refuted findings (1)</summary>');
+    expect(output).toContain('src/old.ts:9');
+    expect(output).toContain('mitigated');
+  });
+
+  it('omits the refuted block when nothing was refuted', () => {
+    const output = formatReviewComment(
+      makeResult({ findings: [makeFinding({ message: 'Only open' })] }),
+    );
+    expect(output).not.toContain('Refuted findings');
+  });
+});
+
+describe('formatReviewComment — fixed since last review', () => {
+  it('renders a section for findings that disappeared and omits it when empty', () => {
+    const result = makeResult({
+      findings: [makeFinding({ file: 'src/still.ts', line: 2, message: 'still open' })],
+    });
+    const withFixed = formatReviewComment(result, {
+      fixedSince: [
+        makeFinding({
+          severity: 'high',
+          file: 'src/gone.ts',
+          line: 9,
+          category: 'security',
+          message: 'Removed the unsafe call',
+        }),
+      ],
+    });
+    expect(withFixed).toContain('### Fixed since last review (1)');
+    expect(withFixed).toContain('src/gone.ts:9');
+    expect(withFixed).toContain('Removed the unsafe call');
+    expect(withFixed.indexOf('### Findings')).toBeLessThan(
+      withFixed.indexOf('### Fixed since last review'),
+    );
+
+    const unchanged = formatReviewComment(result);
+    const explicitEmpty = formatReviewComment(result, { fixedSince: [] });
+    expect(explicitEmpty).toBe(unchanged);
+    expect(unchanged).not.toContain('Fixed since last review');
   });
 });

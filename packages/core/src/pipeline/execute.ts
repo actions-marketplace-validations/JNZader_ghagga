@@ -160,12 +160,25 @@ export async function execute(state: PipelineStateBase): Promise<ReviewResult> {
     const generateFns = resolveGenerateTextFns(input, isCliBridge, isGateway, isOllama);
 
     // Step 2: Resolve effective mode (diagnostic → simple for non-SDK backends; ollama keeps it)
-    const effectiveMode = resolveEffectiveMode(resolvedInputMode, isCliBridge, isGateway);
+    let effectiveMode = resolveEffectiveMode(resolvedInputMode, isCliBridge, isGateway);
+    // Diagnostic builds an Ollama client. Direct chat providers stay on their generateFn.
+    const isDirectChat = activeProvider === 'groq' || activeProvider === 'openai-compatible';
+    if (isDirectChat && resolvedInputMode === 'diagnostic') {
+      effectiveMode = 'simple';
+    }
 
     if (effectiveMode !== resolvedInputMode) {
+      const backend =
+        activeProvider === 'groq'
+          ? 'groq'
+          : activeProvider === 'openai-compatible'
+            ? 'openai-compatible'
+            : isCliBridge
+              ? 'CLI bridge'
+              : 'gateway';
       emit({
         step: 'mode-fallback',
-        message: `Diagnostic mode not supported with ${isCliBridge ? 'CLI bridge' : 'gateway'} — falling back to simple mode`,
+        message: `Diagnostic mode not supported with ${backend} — falling back to simple mode`,
       });
     }
 
@@ -179,6 +192,16 @@ export async function execute(state: PipelineStateBase): Promise<ReviewResult> {
     // Combine stack hints, code intelligence context, and call-chain context for agent prompts
     const combinedStackHints = state.stackHints + state.codeIntelContext + state.callChainContext;
 
+    // graph-context-retrieval: the neighborhood rides its OWN dedicated
+    // param (never the stackHints concat — that channel is unfenced) into
+    // every runner; '' keeps each runner's prompt array byte-identical.
+    const graphNeighborhoodContext = state.graphNeighborhoodContext;
+
+    // review-output-compression: resolve once, thread an explicit boolean
+    // to every runner (same threading as reviewLevel). Default ON; only an
+    // explicit false removes the OUTPUT_STYLE_CALIBRATION appendix.
+    const compressOutput = input.settings.compressOutput !== false;
+
     try {
       switch (effectiveMode) {
         case 'simple':
@@ -187,8 +210,10 @@ export async function execute(state: PipelineStateBase): Promise<ReviewResult> {
             staticContext: state.staticContext,
             memoryContext: state.memoryContext,
             stackHints: combinedStackHints,
+            graphNeighborhoodContext,
             checklistContext: state.checklistContext,
             reviewLevel: input.settings.reviewLevel,
+            compressOutput,
             onProgress: input.onProgress,
             generateFn: generateFns[0],
             // Backward compat fields (not used when generateFn is provided)
@@ -204,8 +229,10 @@ export async function execute(state: PipelineStateBase): Promise<ReviewResult> {
             staticContext: state.staticContext,
             memoryContext: state.memoryContext,
             stackHints: combinedStackHints,
+            graphNeighborhoodContext,
             checklistContext: state.checklistContext,
             reviewLevel: input.settings.reviewLevel,
+            compressOutput,
             onProgress: input.onProgress,
             generateFns,
             concurrency: input.settings?.reviewConcurrency,
@@ -225,8 +252,10 @@ export async function execute(state: PipelineStateBase): Promise<ReviewResult> {
             staticContext: state.staticContext,
             memoryContext: state.memoryContext,
             stackHints: combinedStackHints,
+            graphNeighborhoodContext,
             checklistContext: state.checklistContext,
             reviewLevel: input.settings.reviewLevel,
+            compressOutput,
             onProgress: input.onProgress,
             generateFns,
             concurrency: input.settings?.reviewConcurrency,
@@ -244,12 +273,15 @@ export async function execute(state: PipelineStateBase): Promise<ReviewResult> {
             staticContext: state.staticContext,
             memoryContext: state.memoryContext,
             stackHints: combinedStackHints,
+            graphNeighborhoodContext,
             checklistContext: state.checklistContext,
             reviewLevel: input.settings.reviewLevel,
+            compressOutput,
             onProgress: input.onProgress,
           });
           break;
 
+        case 'hybrid-4r':
         case 'fan-out':
           // Load custom lenses from directory (if configured)
           if (input.settings.lensDir) {
@@ -264,12 +296,28 @@ export async function execute(state: PipelineStateBase): Promise<ReviewResult> {
             staticContext: state.staticContext,
             memoryContext: state.memoryContext,
             stackHints: combinedStackHints,
+            graphNeighborhoodContext,
             checklistContext: state.checklistContext,
+            negativePatternsPrompt: state.negativePatternsPrompt,
             reviewLevel: input.settings.reviewLevel,
+            compressOutput,
             onProgress: input.onProgress,
             generateFns,
             // Forward lens selection from settings (CLI flags > config > defaults)
             ...(input.settings.lenses ? { lenses: input.settings.lenses } : {}),
+            ...(effectiveMode === 'hybrid-4r' || input.settings.pinLensesToFirst === true
+              ? { pinLensesToFirst: true }
+              : {}),
+            ...(typeof input.settings.contrarianCount === 'number' &&
+            Number.isInteger(input.settings.contrarianCount) &&
+            input.settings.contrarianCount >= 1
+              ? { contrarianCount: input.settings.contrarianCount }
+              : {}),
+            ...(typeof input.settings.refuterCount === 'number' &&
+            Number.isInteger(input.settings.refuterCount) &&
+            input.settings.refuterCount >= 2
+              ? { refuterCount: input.settings.refuterCount }
+              : {}),
           });
           break;
 
@@ -279,6 +327,9 @@ export async function execute(state: PipelineStateBase): Promise<ReviewResult> {
         }
       }
     } catch (error) {
+      // Direct chat providers propagate errors so callers (the Action check) fail the run.
+      if (activeProvider === 'groq' || activeProvider === 'openai-compatible') throw error;
+
       // Agent failed — return static results with NEEDS_HUMAN_REVIEW
       console.warn(
         '[ghagga] AI review failed, returning static analysis only:',

@@ -9,7 +9,7 @@
  * Thresholds:
  *   - 60% weighted votes for approve/reject → that decision wins
  *   - 30% minimum confidence gap between approve and reject
- *   - If thresholds not met → NEEDS_HUMAN_REVIEW
+ *   - If thresholds not met → INCONCLUSIVE
  */
 
 import type { GenerateTextFn } from '../providers/generate-fn.js';
@@ -25,12 +25,14 @@ import type {
 import { runWithConcurrency } from '../utils/concurrency.js';
 import { calculateRateSchedule } from '../utils/token-budget.js';
 import {
+  buildGraphNeighborhoodSection,
   buildMemoryContext,
   buildReviewLevelInstruction,
   COMPACT_CALIBRATION,
   CONSENSUS_AGAINST_SYSTEM,
   CONSENSUS_FOR_SYSTEM,
   CONSENSUS_NEUTRAL_SYSTEM,
+  OUTPUT_STYLE_CALIBRATION,
   REVIEW_CALIBRATION,
   STATIC_ANALYSIS_UNTRUSTED_LABEL,
   UNTRUSTED_CONTENT_POLICY,
@@ -77,6 +79,20 @@ export interface ConsensusReviewInput {
 
   /** Optional SOLID/boundary checklist context for structured review. */
   checklistContext?: string;
+
+  /**
+   * Formatted (unfenced) graph-neighborhood text (graph-context-retrieval).
+   * Every stance receives the SAME shared capped string (≤ graphContextMaxTokens
+   * upstream) — ''/absent → no section, prompts byte-identical to baseline.
+   */
+  graphNeighborhoodContext?: string;
+
+  /**
+   * Append the OUTPUT_STYLE_CALIBRATION appendix (review-output-compression)
+   * to every stance. Default undefined/true = ON; explicit false = prompts
+   * byte-identical to the pre-change baseline.
+   */
+  compressOutput?: boolean;
 }
 
 // ─── Constants ──────────────────────────────────────────────────
@@ -140,7 +156,7 @@ export function parseVote(
  * Decision rules:
  *   - If approve ratio ≥ 60% → PASSED
  *   - If reject ratio ≥ 60% → FAILED
- *   - If confidence gap < 30% → NEEDS_HUMAN_REVIEW
+ *   - If totalWeight is 0, confidence gap < 30%, or neither ratio ≥ 60% → INCONCLUSIVE
  */
 export function calculateConsensus(votes: ConsensusVote[]): {
   status: ReviewStatus;
@@ -164,7 +180,7 @@ export function calculateConsensus(votes: ConsensusVote[]): {
   // Prevent division by zero
   if (totalWeight === 0) {
     return {
-      status: 'NEEDS_HUMAN_REVIEW',
+      status: 'INCONCLUSIVE',
       summary: 'All models abstained. Manual review is recommended.',
     };
   }
@@ -176,7 +192,7 @@ export function calculateConsensus(votes: ConsensusVote[]): {
   // Check confidence gap
   if (gap < CONFIDENCE_GAP_THRESHOLD) {
     return {
-      status: 'NEEDS_HUMAN_REVIEW',
+      status: 'INCONCLUSIVE',
       summary: `Consensus inconclusive (approve: ${(approveRatio * 100).toFixed(0)}%, reject: ${(rejectRatio * 100).toFixed(0)}%). The confidence gap (${(gap * 100).toFixed(0)}%) is below the ${(CONFIDENCE_GAP_THRESHOLD * 100).toFixed(0)}% threshold. Manual review recommended.`,
     };
   }
@@ -197,7 +213,7 @@ export function calculateConsensus(votes: ConsensusVote[]): {
   }
 
   return {
-    status: 'NEEDS_HUMAN_REVIEW',
+    status: 'INCONCLUSIVE',
     summary: `No clear consensus reached (approve: ${(approveRatio * 100).toFixed(0)}%, reject: ${(rejectRatio * 100).toFixed(0)}%). Manual review recommended.`,
   };
 }
@@ -271,9 +287,15 @@ export async function runConsensusReview(input: ConsensusReviewInput): Promise<R
         isFirst ? fencedStaticContext : '',
         isFirst ? buildMemoryContext(memoryContext) : '',
         isFirst ? stackHints : '',
+        // graph-context-retrieval: EVERY stance gets the (capped, fenced)
+        // neighborhood — situational awareness is not a first-vote privilege.
+        buildGraphNeighborhoodSection(input.graphNeighborhoodContext ?? ''),
         input.checklistContext ?? '',
         buildReviewLevelInstruction(reviewLevel),
         isFirst ? REVIEW_CALIBRATION : COMPACT_CALIBRATION,
+        // review-output-compression: default ON; explicit false appends ''
+        // which `.filter(Boolean)` drops — prompts stay byte-identical.
+        input.compressOutput !== false ? OUTPUT_STYLE_CALIBRATION : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -293,6 +315,8 @@ export async function runConsensusReview(input: ConsensusReviewInput): Promise<R
       return {
         vote: parseVote(result.text, result.provider as LLMProvider, result.model, config.stance),
         tokensUsed: result.tokensUsed,
+        inputTokens: result.inputTokens,
+        outputTokens: result.outputTokens,
       };
     };
   });
@@ -302,6 +326,16 @@ export async function runConsensusReview(input: ConsensusReviewInput): Promise<R
   // ── Step 2: Collect votes and token usage ──────────────────
   const votes: ConsensusVote[] = [];
   let totalTokens = 0;
+  // graph-context-retrieval T5.2: measured split aggregated alongside
+  // tokensUsed; set on metadata only when a vote actually reported it.
+  // review-output-compression per-side guard: `?? 0` on a one-sided split
+  // wrote a MEASURED ZERO for the missing side — each side is tracked and
+  // summed only when some vote actually reported that side.
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let inputReported = false;
+  let outputReported = false;
+  let splitReported = false;
 
   for (let i = 0; i < results.length; i++) {
     const result = results[i];
@@ -311,6 +345,16 @@ export async function runConsensusReview(input: ConsensusReviewInput): Promise<R
     if (result.status === 'fulfilled') {
       votes.push(result.value.vote);
       totalTokens += result.value.tokensUsed;
+      if (result.value.inputTokens !== undefined) {
+        inputReported = true;
+        splitReported = true;
+        totalInputTokens += result.value.inputTokens;
+      }
+      if (result.value.outputTokens !== undefined) {
+        outputReported = true;
+        splitReported = true;
+        totalOutputTokens += result.value.outputTokens;
+      }
       const v = result.value.vote;
       emit({
         step: `vote-${config.stance}`,
@@ -364,6 +408,14 @@ export async function runConsensusReview(input: ConsensusReviewInput): Promise<R
       provider: votes[0]?.provider ?? models[0]?.provider,
       model: votes[0]?.model ?? models[0]?.model,
       tokensUsed: totalTokens,
+      // Mirror of simple.ts per-side write: a side is exposed as measured only
+      // when at least one vote reported it — never a `?? 0` measured zero.
+      ...(splitReported
+        ? {
+            ...(inputReported ? { inputTokensUsed: totalInputTokens } : {}),
+            ...(outputReported ? { outputTokensUsed: totalOutputTokens } : {}),
+          }
+        : {}),
       executionTimeMs,
       toolsRun: [],
       toolsSkipped: [],

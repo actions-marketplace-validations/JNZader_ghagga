@@ -15,7 +15,9 @@
   - [Health Check](health.md)
   - [Memory System](memory-system.md)
   - [Issue Triage](issue-triage.md)
+  - [PR Explanations](pr-explanations.md)
   - [Security Policy](security.md)
+  - [Security FP Evaluation](security-fp-eval.md)
 
 - Distribution
   - [SaaS (GitHub App)](saas-getting-started.md)

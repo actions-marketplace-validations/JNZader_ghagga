@@ -22,6 +22,8 @@
 
 import { randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as cache from '@actions/cache';
@@ -39,6 +41,8 @@ import {
   DEFAULT_MODELS,
   DEFAULT_SETTINGS,
   formatReviewComment,
+  GROQ_DEPRECATION_WARNING,
+  parseDiffFiles,
   REVIEW_COMMENT_MARKER,
   resolveEmbeddingConfig,
   reviewPipeline,
@@ -60,7 +64,6 @@ const ACTION_LEGACY_PROVIDERS = new Set([
   'anthropic',
   'openai',
   'google',
-  'groq',
   'openrouter',
   'azure',
   'deepseek',
@@ -69,7 +72,13 @@ const ACTION_LEGACY_PROVIDERS = new Set([
 ]);
 
 function resolveActionProvider(raw: string): LLMProvider {
-  if (raw === 'cli-bridge' || raw === 'ollama' || raw === 'gateway') {
+  if (
+    raw === 'cli-bridge' ||
+    raw === 'ollama' ||
+    raw === 'gateway' ||
+    raw === 'groq' ||
+    raw === 'openai-compatible'
+  ) {
     return raw as LLMProvider;
   }
   if (ACTION_LEGACY_PROVIDERS.has(raw)) {
@@ -228,8 +237,9 @@ async function run(): Promise<void> {
       return;
     }
 
-    // Step 3: Resolve API key
+    // Step 3: Resolve API key. The key itself is never written to the log.
     let apiKey: string;
+    let openaiCompatibleBaseUrl: string | undefined;
     if (provider === 'ollama') {
       apiKey = apiKeyInput || 'ollama';
     } else if (provider === 'gateway') {
@@ -238,6 +248,37 @@ async function run(): Promise<void> {
     } else if (provider === 'cli-bridge') {
       // CLI bridge uses whatever credential the tool accepts (optional)
       apiKey = apiKeyInput || '';
+    } else if (provider === 'groq') {
+      core.warning(GROQ_DEPRECATION_WARNING);
+      if (!apiKeyInput) {
+        core.setFailed(
+          'api-key is required for provider groq. Pass a Groq API key (GROQ_API_KEY).',
+        );
+        return;
+      }
+      apiKey = apiKeyInput;
+    } else if (provider === 'openai-compatible') {
+      const baseUrl = core.getInput('base-url').trim();
+      openaiCompatibleBaseUrl = baseUrl;
+      if (!apiKeyInput) {
+        core.setFailed(
+          'api-key is required for provider openai-compatible. Pass the provider API key.',
+        );
+        return;
+      }
+      if (!baseUrl) {
+        core.setFailed(
+          'base-url is required for provider openai-compatible (OpenAI-compatible /v1 root).',
+        );
+        return;
+      }
+      if (!modelInput) {
+        core.setFailed(
+          'model is required for provider openai-compatible. There is no universal default model.',
+        );
+        return;
+      }
+      apiKey = apiKeyInput;
     } else {
       // Should not be reached after resolveActionProvider, but guard defensively
       apiKey = apiKeyInput || '';
@@ -278,17 +319,21 @@ async function run(): Promise<void> {
 
     // The diff comes back as a string when requesting diff format
     const diff = diffResponse.data as unknown as string;
+    const diffText = typeof diff === 'string' ? diff : String(diff);
 
-    if (!diff || (typeof diff === 'string' && diff.trim().length === 0)) {
+    if (!diffText.trim()) {
       core.info('⏭️  PR has no diff content. Skipping review.');
       core.setOutput('status', 'SKIPPED');
       core.setOutput('findings-count', 0);
       return;
     }
 
-    // Step 5.5: Run local static analysis
+    // Step 5.5: Run local static analysis on the PR diff, not the whole checkout.
     core.info('Running static analysis tools...');
     const repoDir = process.env.GITHUB_WORKSPACE ?? '.';
+    const changedFiles = parseDiffFiles(diffText)
+      .map((file) => file.path)
+      .filter((path) => path.length > 0);
     const staticAnalysis = await runLocalAnalysis({
       enableSemgrep,
       enableTrivy,
@@ -296,6 +341,8 @@ async function run(): Promise<void> {
       enabledTools,
       disabledTools,
       repoDir,
+      files: changedFiles,
+      diff: diffText,
     });
 
     // Log a summary of static analysis results (dynamic — all tools)
@@ -423,11 +470,12 @@ async function run(): Promise<void> {
     try {
       // Step 6: Run the review pipeline
       result = await reviewPipeline({
-        diff: typeof diff === 'string' ? diff : String(diff),
+        diff: diffText,
         mode,
         provider,
         model,
         apiKey,
+        ...(openaiCompatibleBaseUrl ? { openaiCompatibleBaseUrl } : {}),
         settings: {
           ...DEFAULT_SETTINGS,
           enableSemgrep,
@@ -559,9 +607,49 @@ async function run(): Promise<void> {
 
 // ─── Execute ────────────────────────────────────────────────────
 
+/** undici stores its process-wide Agent here (legacy symbol still written by undici 7). */
+const UNDICI_GLOBAL_DISPATCHER = Symbol.for('undici.globalDispatcher.1');
+
+/**
+ * Drop keep-alive clients left by Groq/GitHub fetch and the Actions HTTP stack.
+ *
+ * undici's default Agent uses keepAliveMaxTimeout of 10 minutes. After the
+ * review comment is posted those sockets are idle but still referenced, so
+ * Node never reaches a natural exit and the Action step hangs.
+ */
+export async function releaseNetworkClients(): Promise<void> {
+  const dispatcher = (globalThis as Record<symbol, { close?: () => Promise<void> | void }>)[
+    UNDICI_GLOBAL_DISPATCHER
+  ];
+  try {
+    await dispatcher?.close?.();
+  } catch (error) {
+    core.warning(
+      `[ghagga] Failed to close undici dispatcher (non-fatal): ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  http.globalAgent.destroy();
+  https.globalAgent.destroy();
+}
+
+/** Close network clients, then exit with the code setFailed already recorded. */
+export async function finishAction(): Promise<void> {
+  await releaseNetworkClients();
+  process.exit(process.exitCode ?? 0);
+}
+
 export { resolveMemoryPaths, run };
 
 // Only auto-run when executed directly (not imported by tests)
 if (process.env.NODE_ENV !== 'test') {
-  run();
+  run()
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      core.setFailed(`GHAGGA review failed: ${message}`);
+    })
+    .finally(() => {
+      void finishAction();
+    });
 }

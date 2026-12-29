@@ -28,7 +28,13 @@
 // core's graph schema is the canonical graph representation, and importing it
 // `import type` keeps it strictly in type position (R-AGNOSTIC: forge may import
 // core in TYPE position only; core MUST NOT import forge at all).
-import type { DependencyGraph, GraphMetadata } from 'ghagga-core';
+import type {
+  DependencyGraph,
+  ExplanationIdentity,
+  ExplanationSnapshot,
+  GraphMetadata,
+  NonAnswerExplanationOutcome,
+} from 'ghagga-core';
 import type {
   ChangedFile,
   ChangeRequest,
@@ -110,6 +116,11 @@ export interface InlineComment {
     /** Line on the head revision (GitLab `position[new_line]`). */
     newLine?: number;
   };
+  /**
+   * GitHub pull-review commit the comment anchors to (`commit_id`).
+   * Absent on forges that anchor through {@link position} instead.
+   */
+  commitSha?: string;
   /** Comment body (markdown). */
   body: string;
 }
@@ -177,6 +188,47 @@ export interface GraphReadCapable {
   fetchGraphMetadata(repo: RepoRef): Promise<GraphMetadata | null>;
 }
 
+/**
+ * Optional: adapter can READ a single file's contents at a ref, no clone.
+ *
+ * A single-method capability (composed as `Partial<>` on {@link ForgeAdapter}),
+ * narrowed by method-presence (`'fetchFileContents' in adapter`) like every other
+ * optional capability. `null` means "no such file at this ref" (missing, or the
+ * path is a directory/submodule) — distinct from a throw, which is a real fault
+ * (auth, rate-limit, oversize). Used to give code-blind (no-checkout) triage some
+ * code-in-evidence.
+ */
+export interface FileReadCapable {
+  /**
+   * Read a repo-relative file's UTF-8 contents at `ref`, or null if not a file
+   * there. `ref` is optional — omitted reads the repository default branch (for
+   * issue triage, which has no natural SHA).
+   */
+  fetchFileContents(repo: RepoRef, path: string, ref?: string): Promise<string | null>;
+}
+
+/**
+ * Optional: adapter can SEARCH a repo's code for a term, no clone.
+ *
+ * A single-method capability (composed as `Partial<>` on {@link ForgeAdapter}),
+ * narrowed by method-presence (`'searchCode' in adapter`) like every other
+ * optional capability — there is no `ForgeCapabilities` flag for it. Used to
+ * give code-blind (no-checkout) triage a fallback source of candidate paths
+ * when {@link FileReadCapable}-driven path discovery from the issue text alone
+ * finds too few files: the caller extracts an identifier the reporter named
+ * (backtick-quoted) and searches the repo's DEFAULT branch for it (a GitHub
+ * code-search limitation the caller accepts).
+ */
+export interface SearchCapable {
+  /**
+   * Search the repo's code for `term`, returning matching file paths (deduped,
+   * capped at `limit`, first-appearance order). Never throws — a real fault
+   * (auth, rate-limit/throttle, malformed response) degrades to `[]` so triage
+   * proceeds with whatever else it already has.
+   */
+  searchCode(repo: RepoRef, term: string, limit: number): Promise<string[]>;
+}
+
 /** Optional: adapter can publish line-anchored inline comments. */
 export interface InlineCapable {
   /** Publish a batch of inline comments; partial success is reported. */
@@ -192,6 +244,93 @@ export interface MarkerExtractable {
   extractMarker(body: string, marker: CommentMarker): string | null;
 }
 
+/** A revision-pinned explanation snapshot, or a core-compatible non-answer. */
+export type ExplanationSnapshotReadResult =
+  | { readonly kind: 'SNAPSHOT'; readonly snapshot: ExplanationSnapshot }
+  | (Pick<NonAnswerExplanationOutcome, 'reason'> & {
+      readonly kind: 'STALE' | 'INVALID';
+    });
+
+/** Optional: adapter can acquire every explanation byte through one pinned read. */
+export interface ExplanationSnapshotCapable {
+  /**
+   * Acquire a snapshot bound to the requested revision without composing live
+   * PR-number reads. A missing or unprovable response is never repaired from
+   * another endpoint: callers receive STALE or INVALID instead.
+   */
+  fetchExplanationSnapshot(
+    identity: ExplanationIdentity,
+    ref: ChangeRequestRef,
+  ): Promise<ExplanationSnapshotReadResult>;
+}
+
+/** Explanation comments are independent from legacy review markers. */
+export type ExplanationCommentChannel = 'progress' | 'answer';
+
+/**
+ * Exact identity required to reconcile an explanation-owned comment.
+ *
+ * `ownerId` is a stable forge-native account ID. Repository namespace, login,
+ * and marker text are labels, not proof of ownership.
+ */
+export interface ExplanationCommentRef {
+  readonly forgeInstance: string;
+  readonly installationId: string;
+  readonly repositoryId: string;
+  readonly changeRequest: ChangeRequestRef;
+  readonly ownerId: string;
+  readonly channel: ExplanationCommentChannel;
+  readonly invocationId: string;
+}
+
+/** An explanation-comment lookup is intentionally three-state. */
+export type ExplanationCommentLookup =
+  | {
+      readonly kind: 'FOUND';
+      readonly commentId: CommentId;
+      readonly reference: ExplanationCommentRef;
+    }
+  | { readonly kind: 'ABSENT' }
+  | { readonly kind: 'INCOMPLETE'; readonly reason: string };
+
+/**
+ * Optional explanation publication seam. It delegates one typed operation at a
+ * time; it does not choose create versus update or turn ABSENT into authority
+ * to recreate a comment. That durable orchestration belongs to Unit 5.
+ */
+export interface ExplanationPublicationCapable {
+  lookupExplanationComment(reference: ExplanationCommentRef): Promise<ExplanationCommentLookup>;
+  createExplanationComment(reference: ExplanationCommentRef, body: string): Promise<CommentId>;
+  updateExplanationComment(
+    reference: ExplanationCommentRef,
+    commentId: CommentId,
+    body: string,
+  ): Promise<void>;
+}
+
+/**
+ * Optional digest-issue publication seam (nightly-health-digest).
+ *
+ * GitHub-only in v1: the GitLab client port exposes MR notes only
+ * (`gitlab-client-port.ts` — no issues API), so `GitLabForgeAdapter` implements
+ * BOTH verbs by throwing an explicit unsupported error rather than silently
+ * no-oping (an invisible publication gap is worse than a loud refusal). The
+ * digest worker treats "verb present and callable" as the GitHub gate.
+ */
+export interface DigestPublicationCapable {
+  /** Create the repository's digest issue; returns its forge-native number. */
+  createDigestIssue(repo: RepoRef, title: string, body: string): Promise<{ number: number }>;
+  /** Overwrite the digest issue body in place by its forge-native number. */
+  updateDigestIssue(repo: RepoRef, issueNumber: number, body: string): Promise<void>;
+  /**
+   * Find the repository's OPEN digest issue by exact title; null when none.
+   * Adopt-before-create idempotency for the digest worker: a crashed
+   * attempt that already created the issue must be adopted on retry, not
+   * duplicated (the DB one-open invariant cannot see forge-side orphans).
+   */
+  findOpenDigestIssue(repo: RepoRef, title: string): Promise<{ number: number } | null>;
+}
+
 /**
  * The full adapter type the engine consumes.
  *
@@ -205,5 +344,10 @@ export interface MarkerExtractable {
 export type ForgeAdapter = ForgeAdapterBase &
   Partial<ReactionCapable> &
   (GraphReadCapable | { fetchGraph?: never; fetchGraphMetadata?: never }) &
+  Partial<FileReadCapable> &
+  Partial<SearchCapable> &
   Partial<InlineCapable> &
-  Partial<MarkerExtractable>;
+  Partial<MarkerExtractable> &
+  Partial<ExplanationSnapshotCapable> &
+  Partial<ExplanationPublicationCapable> &
+  Partial<DigestPublicationCapable>;

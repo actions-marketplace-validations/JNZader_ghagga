@@ -1,5 +1,13 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import { Card, CardHeader } from '@/components/Card';
+import {
+  ExplainTour,
+  ExplainTourBanner,
+  ExplainTourReplayButton,
+} from '@/components/explain-tour/ExplainTour';
+import { buildExplainTourSteps } from '@/components/explain-tour/steps';
+import { useExplainTour } from '@/components/explain-tour/useExplainTour';
+import { PrExplanationsSection } from '@/components/settings/PrExplanationsSection';
 import { ProviderChainEditor } from '@/components/settings/ProviderChainEditor';
 import type { ProviderEntryState } from '@/components/settings/ProviderEntry';
 import { KNOWN_MODELS } from '@/components/settings/provider-fields/shared';
@@ -43,6 +51,17 @@ export function GlobalSettings() {
   const { data: settings, isLoading: settingsLoading } =
     useInstallationSettings(selectedInstallation);
   const updateSettings = useUpdateInstallationSettings();
+  const explanationsVisible =
+    !instLoading &&
+    !instError &&
+    !hasNoInstallations &&
+    selectedInstallation > 0 &&
+    !settingsLoading;
+  const explainTour = useExplainTour(explanationsVisible);
+  const explainTourSteps = useMemo(
+    () => buildExplainTourSteps({ scope: 'installation', editable: true }),
+    [],
+  );
 
   // ── Form state ──────────────────────────────────────────────
   const [enableSemgrep, setEnableSemgrep] = useState(true);
@@ -50,6 +69,7 @@ export function GlobalSettings() {
   const [enableCpd, setEnableCpd] = useState(false);
   const [enableMemory, setEnableMemory] = useState(true);
   const [enableBlastRadius, setEnableBlastRadius] = useState(false);
+  const [explanationsEnabled, setExplanationsEnabled] = useState(false);
   const [aiReviewEnabled, setAiReviewEnabled] = useState(true);
   const [providerChain, setProviderChain] = useState<ProviderEntryState[]>([]);
   const [reviewMode, setReviewMode] = useState<ReviewMode>('simple');
@@ -67,6 +87,7 @@ export function GlobalSettings() {
       setEnableCpd(settings.enableCpd);
       setEnableMemory(settings.enableMemory);
       setEnableBlastRadius(settings.enableBlastRadius ?? false);
+      setExplanationsEnabled(settings.explanationsEnabled ?? false);
       setAiReviewEnabled(settings.aiReviewEnabled);
       setReviewMode(settings.reviewMode as ReviewMode);
       setCustomRules(settings.customRules);
@@ -92,6 +113,7 @@ export function GlobalSettings() {
             entry.provider === 'gateway',
           cliModel: entry.cliModel,
           gatewayUrl: entry.gatewayUrl,
+          baseUrl: entry.baseUrl,
         })),
       );
     }
@@ -108,6 +130,9 @@ export function GlobalSettings() {
       ...(entry.apiKey.trim() ? { apiKey: entry.apiKey.trim() } : {}),
       ...(entry.provider === 'cli-bridge' && entry.cliModel ? { cliModel: entry.cliModel } : {}),
       ...(entry.provider === 'gateway' && entry.gatewayUrl ? { gatewayUrl: entry.gatewayUrl } : {}),
+      ...(entry.provider === 'openai-compatible' && entry.baseUrl?.trim()
+        ? { baseUrl: entry.baseUrl.trim() }
+        : {}),
     }));
 
     await updateSettings.mutateAsync({
@@ -120,6 +145,7 @@ export function GlobalSettings() {
       enableCpd,
       enableMemory,
       enableBlastRadius,
+      explanationsEnabled,
       customRules,
       ignorePatterns: ignorePatterns
         .split('\n')
@@ -137,26 +163,41 @@ export function GlobalSettings() {
   return (
     <div>
       {/* Header */}
-      <div className="mb-6 flex items-center justify-between">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-text-primary">Global Settings</h1>
           <p className="mt-1 text-text-secondary">Default settings inherited by all repositories</p>
         </div>
 
-        {installations && installations.length > 1 && (
-          <select
-            value={selectedInstallation}
-            onChange={(e) => setSelectedInstallation(Number(e.target.value))}
-            className="select-field w-64"
-          >
-            {installations.map((inst) => (
-              <option key={inst.id} value={inst.id}>
-                {inst.accountLogin} ({inst.accountType})
-              </option>
-            ))}
-          </select>
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <ExplainTourReplayButton visible={explanationsVisible} onReplay={explainTour.replay} />
+          {installations && installations.length > 1 && (
+            <select
+              value={selectedInstallation}
+              onChange={(e) => setSelectedInstallation(Number(e.target.value))}
+              className="select-field w-64"
+            >
+              {installations.map((inst) => (
+                <option key={inst.id} value={inst.id}>
+                  {inst.accountLogin} ({inst.accountType})
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
       </div>
+
+      <ExplainTourBanner
+        visible={explainTour.bannerVisible}
+        tourOpen={explainTour.open}
+        onStart={explainTour.replay}
+        onDismiss={explainTour.dismissBanner}
+      />
+      <ExplainTour
+        open={explainTour.open}
+        steps={explainTourSteps}
+        onDismiss={explainTour.dismissTour}
+      />
 
       {instLoading ? (
         /* ── Loading: fetching the caller's GitHub App installations ── */
@@ -342,6 +383,13 @@ export function GlobalSettings() {
             )}
           </Card>
 
+          <PrExplanationsSection
+            mode="edit"
+            enabled={explanationsEnabled}
+            onChange={setExplanationsEnabled}
+            description="Let maintainers ask /ghagga explain on a pull request. Repositories using global settings inherit this opt-in."
+          />
+
           {/* ── AI Review ────────────────────────────────────── */}
           <Card>
             <div className="flex items-center justify-between">
@@ -402,7 +450,8 @@ export function GlobalSettings() {
                   </div>
                   <p className="mt-1 text-xs text-text-secondary">
                     Simple: 1 LLM call &middot; Workflow: 5 specialist agents &middot; Consensus: 3
-                    stances debate
+                    stances debate. SaaS settings persist only these three modes; fan-out is
+                    `/ghagga fan-out` on the PR.
                   </p>
                 </div>
               </div>
@@ -454,7 +503,12 @@ export function GlobalSettings() {
 
           {/* ── Save Button ──────────────────────────────────── */}
           <div className="flex items-center gap-4">
-            <button type="submit" disabled={updateSettings.isPending} className="btn-primary">
+            <button
+              type="submit"
+              data-critical-save="true"
+              disabled={updateSettings.isPending}
+              className="btn-primary"
+            >
               {updateSettings.isPending ? 'Saving...' : 'Save Global Settings'}
             </button>
             {saveSuccess && (

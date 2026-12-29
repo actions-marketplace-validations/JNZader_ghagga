@@ -81,6 +81,11 @@ export interface ReviewOptions {
   provider: LLMProvider;
   model: string;
   apiKey: string;
+  /**
+   * Base URL for provider `openai-compatible`.
+   * Flag / OPENAI_COMPATIBLE_BASE_URL wins; `.ghagga.json` `baseUrl` fills the gap.
+   */
+  baseUrl?: string;
   /** Output format. When set, TUI decorations are suppressed. */
   outputFormat?: 'json' | 'sarif' | 'markdown';
   /** Package version for SARIF output. */
@@ -126,11 +131,31 @@ export interface ReviewOptions {
   /** Path to custom lens definitions directory (from --lens-dir flag). */
   lensDir?: string;
   /**
+   * Fail-closed review anchor. When a hex SHA, HEAD must resolve to that
+   * commit before the pipeline runs. `"auto"` skips the mismatch check.
+   */
+  anchor?: string;
+  /**
    * Explicit blast-radius override from `--no-blast-radius`. `false` forces
    * blast-radius off regardless of graph presence / config; `undefined`
    * defers to `.ghagga.json`/auto-detection (see `resolveBlastRadiusEnabled`).
    */
   blastRadius?: boolean;
+  /**
+   * Explicit graph-neighborhood context override from
+   * `--no-graph-context` (graph-context-retrieval). `false` forces the
+   * step off regardless of graph presence / config; `undefined` defers to
+   * `.ghagga.json`/auto-detection (see `resolveGraphContextEnabled`).
+   */
+  graphContext?: boolean;
+  /**
+   * Explicit output style calibration override from
+   * `--no-compress-output` (review-output-compression). `false` removes
+   * the OUTPUT_STYLE_CALIBRATION appendix from every prose voice;
+   * `undefined`/`true` defers to `.ghagga.json`/default-ON (see
+   * `resolveCompressOutputEnabled`).
+   */
+  compressOutput?: boolean;
 }
 
 /**
@@ -173,11 +198,33 @@ interface GhaggaConfig {
   // Pluggable review lenses (fan-out mode)
   lenses?: string[];
   /**
+   * When true, fan-out pins every lens to generateFns[0] (the first
+   * providerChain / generateFn entry). Default/omit keeps round-robin.
+   */
+  pinLensesToFirst?: boolean;
+  /**
+   * Opt-in unlensed whole-diff contrarian voices in fan-out.
+   * When set, must be a JSON number that is an integer >= 1.
+   */
+  contrarianCount?: number;
+  /**
+   * Opt-in batched 2-of-K refuters over critical fan-out findings.
+   * When set, must be a JSON number that is an integer >= 2.
+   */
+  refuterCount?: number;
+  /**
    * Per-voice cross-engine provider chain (BL-CLI-PROVIDER-CHAIN). When set,
    * consensus (3-vote) and fan-out (N-lens) modes round-robin each voice
    * across these gateway entries instead of hammering a single engine.
+   * Fan-out opt-in `pinLensesToFirst: true` pins every lens to generateFns[0]
+   * instead of round-robin.
    */
   providerChain?: GhaggaConfigProviderChainEntry[];
+  /**
+   * OpenAI-compatible API root. Used when `--provider openai-compatible`
+   * and `--base-url` / OPENAI_COMPATIBLE_BASE_URL are omitted.
+   */
+  baseUrl?: string;
   /**
    * Enable blast-radius filtering (design v2 D7). `true`/`false` override
    * auto-detection (`.ghagga/graph.json` presence); omit to auto-detect.
@@ -185,6 +232,26 @@ interface GhaggaConfig {
    * over this config key.
    */
   enableBlastRadius?: boolean;
+  /**
+   * Enable the graph-neighborhood context step (graph-context-retrieval).
+   * Same precedence as `enableBlastRadius`: `--no-graph-context` wins,
+   * then this key, then auto-detection (`.ghagga/graph.json` presence).
+   */
+  enableGraphContext?: boolean;
+  /**
+   * Max tokens for the graph-neighborhood context sidecar. Optional
+   * positive integer; omitted uses the core default (1,200).
+   */
+  graphContextMaxTokens?: number;
+  /**
+   * Disable the OUTPUT_STYLE_CALIBRATION appendix on review voices
+   * (review-output-compression). Default ON; `false` (or
+   * `--no-compress-output`, which always wins) makes every prompt
+   * byte-identical to the pre-change baseline.
+   */
+  compressOutput?: boolean;
+  /** Fail-closed review anchor. Hex SHA or `"auto"`. CLI `--anchor` wins. */
+  anchor?: string;
 }
 
 // ─── Main Command ───────────────────────────────────────────────
@@ -272,14 +339,66 @@ export async function reviewCommand(targetPath: string, options: ReviewOptions):
     }
 
     // Step 2: Load optional config file
-    const fileConfig = loadConfigFile(repoPath, options.config);
+    // A pull request checkout is the head commit. Config, lenses, and the
+    // graph on that commit are attacker-controlled, including for a fork or
+    // an author without write. Those inputs are not read from the head.
+    // Operator flags (--disable-tool, --lenses, --lens-dir) still apply.
+    const trustHead = options.pr == null && options.mr == null;
+    const fileConfig = trustHead ? loadConfigFile(repoPath, options.config) : {};
+
+    const configBaseUrl = typeof fileConfig.baseUrl === 'string' ? fileConfig.baseUrl.trim() : '';
+    const openaiCompatibleBaseUrl = options.baseUrl?.trim() || configBaseUrl;
+    if (!options.quick && options.provider === 'openai-compatible' && !openaiCompatibleBaseUrl) {
+      tui.log.error(
+        '❌ openai-compatible provider requires a base URL.\n' +
+          '   Pass --base-url, set OPENAI_COMPATIBLE_BASE_URL, or set "baseUrl" in .ghagga.json.',
+      );
+      process.exit(1);
+    }
+
+    // Step 2.5: Fail-closed --anchor. CLI flag wins over `.ghagga.json`.
+    // Omitted / "auto" skip the mismatch check. Anything else must be a
+    // hex SHA that resolves to the same commit as HEAD — never checkout.
+    const resolvedAnchor = options.anchor !== undefined ? options.anchor : fileConfig.anchor;
+    const anchorCheck = checkReviewAnchor(repoPath, resolvedAnchor);
+    if (!anchorCheck.ok) {
+      tui.log.error(anchorCheck.message);
+      process.exit(1);
+      return;
+    }
 
     // Step 3: Merge settings (CLI options take priority over config file)
-    const settings = mergeSettings(options, fileConfig);
+    const settings = mergeSettings(options, fileConfig, trustHead);
 
     // Step 3.4: Resolve blast-radius auto-ON (design v2 D7) — resolved
     // against repoPath (the review target), not process.cwd() (CRITICAL-2).
-    settings.enableBlastRadius = resolveBlastRadiusEnabled(repoPath, options, fileConfig);
+    settings.enableBlastRadius = resolveBlastRadiusEnabled(
+      repoPath,
+      options,
+      fileConfig,
+      trustHead,
+    );
+
+    // Step 3.4b: Resolve graph-neighborhood context auto-ON
+    // (graph-context-retrieval) — same precedence/auto-detection as
+    // blast-radius, so `ghagga index` + `ghagga review` lights both up.
+    settings.enableGraphContext = resolveGraphContextEnabled(
+      repoPath,
+      options,
+      fileConfig,
+      trustHead,
+    );
+    if (
+      typeof fileConfig.graphContextMaxTokens === 'number' &&
+      fileConfig.graphContextMaxTokens > 0
+    ) {
+      settings.graphContextMaxTokens = fileConfig.graphContextMaxTokens;
+    }
+
+    // Step 3.4c: Resolve output style calibration (review-output-compression).
+    // Default ON — only an explicit `--no-compress-output` (flag) or
+    // `.ghagga.json` `compressOutput: false` turns it off; the flag wins.
+    settings.compressOutput = resolveCompressOutputEnabled(options, fileConfig);
 
     // Step 3.4.5: Wire the local FilesystemGraphLoader + fs fileReader when
     // blast-radius is enabled (design v2 D3/D4), and surface staleness
@@ -302,7 +421,12 @@ export async function reviewCommand(targetPath: string, options: ReviewOptions):
     // symbol-precise blast-radius narrowing (scip-symbol-exclusion D0).
     let currentHead: string | undefined;
 
-    if (settings.enableBlastRadius) {
+    // Graph-context (graph-context-retrieval): when ONLY graph-context is
+    // enabled (e.g. `--no-blast-radius` with a graph present), the loader
+    // is still wired — prepare's step 2.5b loads the graph for the
+    // neighborhood step, and the staleness/coverage advisories below stay
+    // accurate for either consumer.
+    if (settings.enableBlastRadius || settings.enableGraphContext) {
       const filesystemGraphLoader = new FilesystemGraphLoader(repoPath, {
         onOversize: (bytes, max) => {
           tui.log.warn(
@@ -474,6 +598,7 @@ export async function reviewCommand(targetPath: string, options: ReviewOptions):
       provider: options.provider,
       model: options.model,
       apiKey: options.apiKey,
+      ...(openaiCompatibleBaseUrl ? { openaiCompatibleBaseUrl } : {}),
       settings,
       context: {
         repoFullName,
@@ -855,6 +980,67 @@ function issueLog(options: ReviewOptions, message: string): void {
   }
 }
 
+// ─── Fail-closed review anchor ───────────────────────────────────
+
+const ANCHOR_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+/** Result of {@link checkReviewAnchor}. `ok: false` must exit(1) and return. */
+interface AnchorCheckResult {
+  ok: boolean;
+  message: string;
+}
+
+/**
+ * Enforce fail-closed `--anchor` / `.ghagga.json` `anchor`.
+ * Does not mutate the worktree. Does not require a clean index.
+ */
+function checkReviewAnchor(repoPath: string, anchor: string | undefined): AnchorCheckResult {
+  if (anchor === undefined || anchor === 'auto') {
+    return { ok: true, message: '' };
+  }
+
+  if (!ANCHOR_SHA_RE.test(anchor)) {
+    return {
+      ok: false,
+      message: `❌ Invalid anchor "${anchor}". Expected a git SHA (7–40 hex chars) or "auto".`,
+    };
+  }
+
+  let headSha = '';
+  let requestedSha = '';
+  try {
+    headSha = execSync('git rev-parse HEAD', {
+      cwd: repoPath,
+      encoding: 'utf-8',
+    }).trim();
+    requestedSha = execSync(`git rev-parse --verify ${anchor}^{commit}`, {
+      cwd: repoPath,
+      encoding: 'utf-8',
+    }).trim();
+  } catch {
+    return {
+      ok: false,
+      message: `❌ Could not resolve git HEAD or requested anchor ${anchor}.`,
+    };
+  }
+
+  if (!headSha || !requestedSha) {
+    return {
+      ok: false,
+      message: `❌ Could not resolve git HEAD or requested anchor ${anchor}.`,
+    };
+  }
+
+  if (headSha !== requestedSha) {
+    return {
+      ok: false,
+      message: `❌ HEAD ${headSha} does not match requested anchor ${requestedSha}.`,
+    };
+  }
+
+  return { ok: true, message: '' };
+}
+
 // ─── Git Diff ───────────────────────────────────────────────────
 
 /**
@@ -967,6 +1153,42 @@ function loadConfigFile(repoPath: string, configPath?: string): GhaggaConfig {
     }
   }
 
+  if (parsed.pinLensesToFirst !== undefined && typeof parsed.pinLensesToFirst !== 'boolean') {
+    tui.log.error(
+      `❌ Invalid .ghagga.json pinLensesToFirst: expected boolean, got ${JSON.stringify(parsed.pinLensesToFirst)}`,
+    );
+    process.exit(1);
+    return {};
+  }
+
+  if (parsed.contrarianCount !== undefined) {
+    if (
+      typeof parsed.contrarianCount !== 'number' ||
+      !Number.isInteger(parsed.contrarianCount) ||
+      parsed.contrarianCount < 1
+    ) {
+      tui.log.error(
+        `❌ Invalid .ghagga.json contrarianCount: expected integer >= 1, got ${JSON.stringify(parsed.contrarianCount)}`,
+      );
+      process.exit(1);
+      return {};
+    }
+  }
+
+  if (parsed.refuterCount !== undefined) {
+    if (
+      typeof parsed.refuterCount !== 'number' ||
+      !Number.isInteger(parsed.refuterCount) ||
+      parsed.refuterCount < 2
+    ) {
+      tui.log.error(
+        `❌ Invalid .ghagga.json refuterCount: expected integer >= 2, got ${JSON.stringify(parsed.refuterCount)}`,
+      );
+      process.exit(1);
+      return {};
+    }
+  }
+
   return parsed;
 }
 
@@ -1032,11 +1254,74 @@ export function resolveBlastRadiusEnabled(
   repoPath: string,
   options: Pick<ReviewOptions, 'blastRadius'>,
   fileConfig: Pick<GhaggaConfig, 'enableBlastRadius'>,
+  trustWorkingTree = true,
 ): boolean {
   if (options.blastRadius === false) return false;
+  // The working tree of a pull request is the head. Do not auto-enable
+  // from a graph that commit can rewrite.
+  if (!trustWorkingTree) return false;
   if (fileConfig.enableBlastRadius === false) return false;
   if (fileConfig.enableBlastRadius === true) return true;
   return existsSync(join(repoPath, '.ghagga', 'graph.json'));
+}
+
+/**
+ * Resolve whether the graph-neighborhood context step should be enabled
+ * for this review run (graph-context-retrieval) — mirrors
+ * `resolveBlastRadiusEnabled` exactly.
+ *
+ * Precedence (highest to lowest):
+ *   1. `--no-graph-context` (options.graphContext === false) → OFF
+ *   2. `.ghagga.json` `enableGraphContext` (explicit true/false) → that value
+ *   3. Auto-ON when `<repoPath>/.ghagga/graph.json` exists
+ *   4. OFF (no graph, no override)
+ *
+ * Same repoPath-relative existence check as blast-radius (CRITICAL-2).
+ */
+export function resolveGraphContextEnabled(
+  repoPath: string,
+  options: Pick<ReviewOptions, 'graphContext'>,
+  fileConfig: Pick<GhaggaConfig, 'enableGraphContext'>,
+  trustWorkingTree = true,
+): boolean {
+  if (options.graphContext === false) return false;
+  if (!trustWorkingTree) return false;
+  if (fileConfig.enableGraphContext === false) return false;
+  if (fileConfig.enableGraphContext === true) return true;
+  return existsSync(join(repoPath, '.ghagga', 'graph.json'));
+}
+
+/**
+ * Resolve whether output style calibration
+ * (review-output-compression) stays ON for this review run.
+ *
+ * Unlike graph-context there is NO environmental precondition (no graph
+ * to detect), so there is no repoPath probe — only flag/config/default.
+ *
+ * Precedence (highest to lowest), inverted from
+ * `resolveGraphContextEnabled` because the default is ON:
+ *   1. `--no-compress-output` (options.compressOutput === false) → OFF
+ *   2. `.ghagga.json` `compressOutput: false` → OFF
+ *   3. ON (default)
+ */
+export function resolveCompressOutputEnabled(
+  options: Pick<ReviewOptions, 'compressOutput'>,
+  fileConfig: Pick<GhaggaConfig, 'compressOutput'>,
+): boolean {
+  // 4R RES-003: hard-exit on a non-boolean value (string "false", null,
+  // 0) — the pinLensesToFirst precedent (review.ts:1120). A silent
+  // degrade-to-ON ignored the user's explicit OFF intent.
+  for (const [source, value] of [
+    ['CLI option', options.compressOutput],
+    ['.ghagga.json compressOutput', fileConfig.compressOutput],
+  ] as const) {
+    if (value !== undefined && typeof value !== 'boolean') {
+      throw new Error(`Invalid ${source}: expected boolean, got ${JSON.stringify(value)}`);
+    }
+  }
+  if (options.compressOutput === false) return false;
+  if (fileConfig.compressOutput === false) return false;
+  return true;
 }
 
 /**
@@ -1140,7 +1425,11 @@ export function computeUncoveredLanguages(
  * Deprecated --no-semgrep/--no-trivy/--no-cpd flags are translated into
  * disabledTools entries.
  */
-function mergeSettings(options: ReviewOptions, fileConfig: GhaggaConfig): ReviewSettings {
+function mergeSettings(
+  options: ReviewOptions,
+  fileConfig: GhaggaConfig,
+  trustHead = true,
+): ReviewSettings {
   // Collect disabledTools from: deprecated flags + CLI --disable-tool + config file
   const disabledTools = new Set<string>(DEFAULT_SETTINGS.disabledTools ?? []);
 
@@ -1189,7 +1478,10 @@ function mergeSettings(options: ReviewOptions, fileConfig: GhaggaConfig): Review
   // Resolve lens directory: CLI --lens-dir > default .ghagga/lenses/
   // The lensDir is resolved to an absolute path relative to the repo root later,
   // but we set the default convention here.
-  const lensDir = options.lensDir ?? join(resolve('.'), '.ghagga', 'lenses');
+  // Lenses on the pull request head are not a trusted source. An explicit
+  // --lens-dir is the operator's path, not the head's.
+  const lensDir =
+    options.lensDir ?? (trustHead ? join(resolve('.'), '.ghagga', 'lenses') : undefined);
 
   return {
     enableSemgrep: options.semgrep ?? fileConfig.enableSemgrep ?? DEFAULT_SETTINGS.enableSemgrep,
@@ -1204,6 +1496,17 @@ function mergeSettings(options: ReviewOptions, fileConfig: GhaggaConfig): Review
     enabledTools: Array.from(enabledTools),
     lenses,
     lensDir,
+    ...(fileConfig.pinLensesToFirst === true ? { pinLensesToFirst: true } : {}),
+    ...(typeof fileConfig.contrarianCount === 'number' &&
+    Number.isInteger(fileConfig.contrarianCount) &&
+    fileConfig.contrarianCount >= 1
+      ? { contrarianCount: fileConfig.contrarianCount }
+      : {}),
+    ...(typeof fileConfig.refuterCount === 'number' &&
+    Number.isInteger(fileConfig.refuterCount) &&
+    fileConfig.refuterCount >= 2
+      ? { refuterCount: fileConfig.refuterCount }
+      : {}),
   };
 }
 
@@ -1384,6 +1687,7 @@ function getExitCode(status: ReviewStatus): number {
     case 'FAILED':
     case 'NEEDS_HUMAN_REVIEW':
     case 'PARTIAL':
+    case 'INCONCLUSIVE':
       return 1;
     default: {
       const _exhaustive: never = status;

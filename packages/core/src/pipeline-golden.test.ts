@@ -49,7 +49,12 @@ vi.mock('./agents/fan-out-lenses.js', () => ({
   runFanOutReview: vi.fn(),
   loadLensesFromDir: vi.fn(),
 }));
-vi.mock('./graph/blast-radius.js', () => ({ computeBlastRadius: vi.fn() }));
+// Partial mock (graph-context-retrieval): buildReverseIndex passes through
+// the real implementation for the graph-neighborhood step (graph/neighbors.js).
+vi.mock('./graph/blast-radius.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./graph/blast-radius.js')>();
+  return { ...actual, computeBlastRadius: vi.fn() };
+});
 vi.mock('./memory/search.js', () => ({ searchMemoryForContext: vi.fn() }));
 vi.mock('./memory/persist.js', () => ({ persistReviewObservations: vi.fn() }));
 vi.mock('./tools/plugins/index.js', () => ({ initializeDefaultTools: vi.fn() }));
@@ -61,6 +66,13 @@ vi.mock('./exploitability/index.js', () => ({
   analyzeUsage: vi.fn(),
 }));
 vi.mock('./recursive/index.js', () => ({ recursiveReview: vi.fn() }));
+vi.mock('./security/suggestion-re-review.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./security/suggestion-re-review.js')>();
+  return {
+    ...actual,
+    reReviewSecuritySuggestionsWithLlm: vi.fn(async (findings: unknown) => findings),
+  };
+});
 vi.mock('./doc-validation/index.js', () => ({
   extractChangedSymbols: vi.fn(),
   scanDocsForSymbols: vi.fn(),
@@ -656,10 +668,128 @@ describe('golden: baseline & modes', () => {
     expect(run.golden).toMatchSnapshot();
   });
 
+  it('mode: hybrid-4r forces pinLensesToFirst true even when settings omit it', async () => {
+    await runGolden(makeInput({ mode: 'hybrid-4r' }));
+    expect(runFanOutReview).toHaveBeenCalledWith(
+      expect.objectContaining({ pinLensesToFirst: true }),
+    );
+  });
+
+  it('mode: fan-out forwards pinLensesToFirst only when settings pin is true', async () => {
+    await runGolden(makeInput({ mode: 'fan-out' }));
+    expect(runFanOutReview).toHaveBeenCalledOnce();
+    expect((runFanOutReview as M<typeof runFanOutReview>).mock.calls[0]?.[0]).not.toHaveProperty(
+      'pinLensesToFirst',
+    );
+
+    (runFanOutReview as M<typeof runFanOutReview>).mockClear();
+
+    await runGolden(
+      makeInput({ mode: 'fan-out', settings: makeSettings({ pinLensesToFirst: true }) }),
+    );
+    expect(runFanOutReview).toHaveBeenCalledWith(
+      expect.objectContaining({ pinLensesToFirst: true }),
+    );
+  });
+
+  it('mode: fan-out forwards contrarianCount only when pin and count are set', async () => {
+    await runGolden(makeInput({ mode: 'fan-out' }));
+    expect(runFanOutReview).toHaveBeenCalledOnce();
+    expect((runFanOutReview as M<typeof runFanOutReview>).mock.calls[0]?.[0]).not.toHaveProperty(
+      'contrarianCount',
+    );
+
+    (runFanOutReview as M<typeof runFanOutReview>).mockClear();
+
+    await runGolden(
+      makeInput({
+        mode: 'fan-out',
+        settings: makeSettings({ pinLensesToFirst: true, contrarianCount: 1 }),
+      }),
+    );
+    expect(runFanOutReview).toHaveBeenCalledWith(
+      expect.objectContaining({ pinLensesToFirst: true, contrarianCount: 1 }),
+    );
+  });
+
+  it('mode: fan-out forwards refuterCount only when pin and integer >= 2', async () => {
+    await runGolden(makeInput({ mode: 'fan-out' }));
+    expect(runFanOutReview).toHaveBeenCalledOnce();
+    expect((runFanOutReview as M<typeof runFanOutReview>).mock.calls[0]?.[0]).not.toHaveProperty(
+      'refuterCount',
+    );
+
+    (runFanOutReview as M<typeof runFanOutReview>).mockClear();
+
+    await runGolden(
+      makeInput({
+        mode: 'fan-out',
+        settings: makeSettings({ pinLensesToFirst: true, refuterCount: 2 }),
+      }),
+    );
+    expect(runFanOutReview).toHaveBeenCalledWith(
+      expect.objectContaining({ pinLensesToFirst: true, refuterCount: 2 }),
+    );
+  });
+
   it('mode: diagnostic falls back to simple on gateway', async () => {
     const run = await runGolden(makeInput({ mode: 'diagnostic' }));
     expect(runDiagnosticReview).not.toHaveBeenCalled();
     expect(runSimpleReview).toHaveBeenCalledOnce();
+    expect(run.golden).toMatchSnapshot();
+  });
+});
+
+// ─── Output compression threading (review-output-compression T1.4) ──
+
+describe('golden: output compression threading', () => {
+  it('default (undefined) threads compressOutput: true to every mode runner', async () => {
+    await runGolden(makeInput());
+    expect(runSimpleReview).toHaveBeenCalledWith(expect.objectContaining({ compressOutput: true }));
+
+    await runGolden(makeInput({ mode: 'workflow' }));
+    expect(runWorkflowReview).toHaveBeenCalledWith(
+      expect.objectContaining({ compressOutput: true }),
+    );
+
+    await runGolden(makeInput({ mode: 'consensus' }));
+    expect(runConsensusReview).toHaveBeenCalledWith(
+      expect.objectContaining({ compressOutput: true }),
+    );
+
+    await runGolden(
+      makeInput({ mode: 'diagnostic', provider: 'ollama', model: 'llama3', apiKey: 'ollama-key' }),
+    );
+    expect(runDiagnosticReview).toHaveBeenCalledWith(
+      expect.objectContaining({ compressOutput: true }),
+    );
+
+    await runGolden(makeInput({ mode: 'fan-out' }));
+    expect(runFanOutReview).toHaveBeenCalledWith(expect.objectContaining({ compressOutput: true }));
+  });
+
+  it('settings.compressOutput: false threads an explicit false to every runner', async () => {
+    await runGolden(makeInput({ settings: makeSettings({ compressOutput: false }) }));
+    expect(runSimpleReview).toHaveBeenCalledWith(
+      expect.objectContaining({ compressOutput: false }),
+    );
+
+    await runGolden(
+      makeInput({ mode: 'fan-out', settings: makeSettings({ compressOutput: false }) }),
+    );
+    expect(runFanOutReview).toHaveBeenCalledWith(
+      expect.objectContaining({ compressOutput: false }),
+    );
+  });
+
+  it('default-ON snapshot: threading is invisible to pipeline-observable behavior (the block lives inside the agent prompts)', async () => {
+    // Authored ON-state entry beside the unchanged OFF baseline: with the
+    // agents mocked, the golden must equal the baseline bytes — proving the
+    // default-ON flag adds NO pipeline-observable drift. The block-present-
+    // exactly-once-per-voice contract is pinned by the real-prompt suites
+    // (agents/*.test.ts).
+    const run = await runGolden(makeInput());
+    expect(runSimpleReview).toHaveBeenCalledWith(expect.objectContaining({ compressOutput: true }));
     expect(run.golden).toMatchSnapshot();
   });
 });

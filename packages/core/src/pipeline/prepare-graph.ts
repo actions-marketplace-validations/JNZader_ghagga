@@ -20,9 +20,10 @@
 import { computeBlastRadius } from '../graph/blast-radius.js';
 import { buildCallChainFromDiff, extractChangedSymbolsFromDiff } from '../graph/call-chain.js';
 import { computeChangedSymbolsComplete } from '../graph/changed-symbols.js';
+import { buildBlastRadiusDiagramSummary } from '../graph/diagram-summary.js';
 import { isExactCommitFresh, narrowBySymbols } from '../graph/narrow-symbols.js';
 import { buildReverseDependencyMap, findDependents } from '../graph/reverse-deps.js';
-import type { BlastRadiusMetadata, DependencyGraph } from '../graph/schema.js';
+import type { BlastRadiusMetadata, DependencyGraph, GraphMetadata } from '../graph/schema.js';
 import { isGraphStale } from '../graph/schema.js';
 import type { ProgressEvent, ReviewInput } from '../types.js';
 import type { DiffFile } from '../utils/diff.js';
@@ -56,6 +57,13 @@ export interface BlastRadiusOutcome {
    * bespoke catch).
    */
   graph: DependencyGraph | undefined;
+  /**
+   * Metadata of `graph` (graph-context-retrieval): `null` when the graph
+   * loaded but `loadMetadata()` returned null, `undefined` when no graph
+   * was loaded. Needed by the gather-phase graph-context staleness
+   * ladder — threaded here for the same single-load reason as `graph`.
+   */
+  graphMetadata: GraphMetadata | null | undefined;
 }
 
 /**
@@ -70,6 +78,7 @@ export async function applyBlastRadius(
   let { filteredFiles, filteredDiff } = args;
   let blastRadiusMetadata: BlastRadiusMetadata | undefined;
   let loadedGraph: DependencyGraph | undefined;
+  let loadedGraphMetadata: GraphMetadata | null | undefined;
 
   if (input.settings.enableBlastRadius && input.graphLoader) {
     try {
@@ -77,6 +86,7 @@ export async function applyBlastRadius(
       if (graph) {
         loadedGraph = graph;
         const metadata = await input.graphLoader.loadMetadata();
+        loadedGraphMetadata = metadata ?? null;
         const stale = metadata ? isGraphStale(metadata) : false;
 
         if (stale) {
@@ -156,6 +166,26 @@ export async function applyBlastRadius(
             graphStale: stale,
             ...(narrowedDependents > 0 ? { narrowedDependents } : {}),
           };
+
+          // Blast-radius diagram (blast-radius-diagram): built from the
+          // SAME in-hand `graph` loaded once at the top of this step
+          // (single-load rule — the builder is a pure third consumer,
+          // zero additional graph loads) and the UNTOUCHED `blastResult`.
+          // Gated to this in-cap branch by construction: the exceededCap
+          // branch above keeps counts-only metadata, no diagram (spec
+          // resolution). A builder throw degrades to the counts-only
+          // metadata already assembled — the review always continues.
+          try {
+            const diagram = buildBlastRadiusDiagramSummary(graph, blastResult, stale);
+            if (diagram) {
+              blastRadiusMetadata.diagram = diagram;
+            }
+          } catch (error) {
+            failedSteps.push({
+              step: 'blast-radius-diagram',
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
       } else {
         emit({ step: 'blast-radius', message: 'Blast radius: skipped (no graph available)' });
@@ -184,7 +214,13 @@ export async function applyBlastRadius(
     }
   }
 
-  return { filteredFiles, filteredDiff, blastRadiusMetadata, graph: loadedGraph };
+  return {
+    filteredFiles,
+    filteredDiff,
+    blastRadiusMetadata,
+    graph: loadedGraph,
+    graphMetadata: loadedGraphMetadata,
+  };
 }
 
 /**

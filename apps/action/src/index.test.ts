@@ -238,6 +238,7 @@ describe('GitHub Action', () => {
         NEEDS_HUMAN_REVIEW: '\u26a0\ufe0f NEEDS_HUMAN_REVIEW',
         SKIPPED: '\u23ed\ufe0f SKIPPED',
         PARTIAL: '\u26a1 PARTIAL',
+        INCONCLUSIVE: '\u2753 INCONCLUSIVE',
       };
 
       expect(STATUS_EMOJI.PASSED).toContain('PASSED');
@@ -245,6 +246,7 @@ describe('GitHub Action', () => {
       expect(STATUS_EMOJI.NEEDS_HUMAN_REVIEW).toContain('NEEDS_HUMAN_REVIEW');
       expect(STATUS_EMOJI.SKIPPED).toContain('SKIPPED');
       expect(STATUS_EMOJI.PARTIAL).toContain('PARTIAL');
+      expect(STATUS_EMOJI.INCONCLUSIVE).toContain('INCONCLUSIVE');
     });
 
     it('SEVERITY_EMOJI maps all valid severities', () => {
@@ -309,7 +311,40 @@ describe('GitHub Action', () => {
 // Integration tests — invoke run() directly (enabled by T2.5 guard)
 // ═══════════════════════════════════════════════════════════════
 
-import { resolveMemoryPaths, run } from './index.js';
+import http from 'node:http';
+import https from 'node:https';
+import { finishAction, resolveMemoryPaths, run } from './index.js';
+
+describe('finishAction', () => {
+  it('closes the undici dispatcher and exits with the recorded code', async () => {
+    const close = vi.fn(async () => undefined);
+    const symbol = Symbol.for('undici.globalDispatcher.1');
+    const previous = (globalThis as Record<symbol, unknown>)[symbol];
+    (globalThis as Record<symbol, unknown>)[symbol] = { close };
+    const previousCode = process.exitCode;
+    process.exitCode = 1;
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+    const destroyHttp = vi.spyOn(http.globalAgent, 'destroy').mockImplementation(() => undefined);
+    const destroyHttps = vi.spyOn(https.globalAgent, 'destroy').mockImplementation(() => undefined);
+
+    await finishAction();
+
+    expect(close).toHaveBeenCalledOnce();
+    expect(destroyHttp).toHaveBeenCalledOnce();
+    expect(destroyHttps).toHaveBeenCalledOnce();
+    expect(exit).toHaveBeenCalledWith(1);
+
+    exit.mockRestore();
+    destroyHttp.mockRestore();
+    destroyHttps.mockRestore();
+    process.exitCode = previousCode;
+    if (previous === undefined) {
+      delete (globalThis as Record<symbol, unknown>)[symbol];
+    } else {
+      (globalThis as Record<symbol, unknown>)[symbol] = previous;
+    }
+  });
+});
 
 const defaultStaticAnalysis = {
   semgrep: { status: 'skipped' as const, findings: [], executionTimeMs: 0 },
@@ -376,7 +411,12 @@ describe('run() — integration', () => {
   it('happy path: calls reviewPipeline, posts comment, sets outputs', async () => {
     await run();
 
-    expect(mockRunLocalAnalysis).toHaveBeenCalled();
+    expect(mockRunLocalAnalysis).toHaveBeenCalledWith(
+      expect.objectContaining({
+        files: ['file.ts'],
+        diff: expect.stringContaining('diff --git'),
+      }),
+    );
     // The action remaps the legacy 'github' input via resolveActionProvider() → 'gateway'.
     expect(mockReviewPipeline).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -395,6 +435,104 @@ describe('run() — integration', () => {
     expect(mockSetOutput).toHaveBeenCalledWith('status', 'PASSED');
     expect(mockSetOutput).toHaveBeenCalledWith('findings-count', 0);
     expect(mockSetFailed).not.toHaveBeenCalled();
+  });
+
+  it('provider groq is passed through with the api key and model', async () => {
+    mockGetInput.mockImplementation((name: string) => {
+      const inputs: Record<string, string> = {
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+        mode: 'simple',
+        'api-key': 'gsk_test',
+        'github-token': 'ghp_faketoken',
+        'enable-semgrep': 'true',
+        'enable-trivy': 'true',
+        'enable-cpd': 'true',
+        'enable-memory': 'false',
+      };
+      return inputs[name] ?? '';
+    });
+
+    await run();
+
+    expect(mockReviewPipeline).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+        apiKey: 'gsk_test',
+      }),
+    );
+    expect(mockWarning).not.toHaveBeenCalledWith(expect.stringContaining('no longer supported'));
+    expect(mockWarning).toHaveBeenCalledWith(expect.stringContaining('deprecated'));
+    expect(mockSetFailed).not.toHaveBeenCalled();
+  });
+
+  it('provider openai-compatible is passed through with base url, api key, and model', async () => {
+    mockGetInput.mockImplementation((name: string) => {
+      const inputs: Record<string, string> = {
+        provider: 'openai-compatible',
+        model: 'vendor/model',
+        'base-url': 'https://api.example.com/v1/',
+        mode: 'simple',
+        'api-key': 'sk-test-secret',
+        'github-token': 'ghp_faketoken',
+        'enable-memory': 'false',
+      };
+      return inputs[name] ?? '';
+    });
+
+    await run();
+
+    expect(mockReviewPipeline).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: 'openai-compatible',
+        model: 'vendor/model',
+        apiKey: 'sk-test-secret',
+        openaiCompatibleBaseUrl: 'https://api.example.com/v1/',
+      }),
+    );
+    const logged = JSON.stringify(mockInfo.mock.calls);
+    expect(logged).not.toContain('sk-test-secret');
+    expect(mockSetFailed).not.toHaveBeenCalled();
+  });
+
+  it('provider openai-compatible without base-url fails the action', async () => {
+    mockGetInput.mockImplementation((name: string) => {
+      const inputs: Record<string, string> = {
+        provider: 'openai-compatible',
+        model: 'vendor/model',
+        'api-key': 'sk-test-secret',
+        'github-token': 'ghp_faketoken',
+        'enable-memory': 'false',
+      };
+      return inputs[name] ?? '';
+    });
+
+    await run();
+
+    expect(mockSetFailed).toHaveBeenCalledWith(expect.stringContaining('base-url'));
+    expect(mockReviewPipeline).not.toHaveBeenCalled();
+    const failed = JSON.stringify(mockSetFailed.mock.calls);
+    expect(failed).not.toContain('sk-test-secret');
+  });
+
+  it('provider groq without api-key fails the action', async () => {
+    mockGetInput.mockImplementation((name: string) => {
+      const inputs: Record<string, string> = {
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+        mode: 'simple',
+        'api-key': '',
+        'github-token': 'ghp_faketoken',
+        'enable-memory': 'false',
+      };
+      return inputs[name] ?? '';
+    });
+
+    await run();
+
+    expect(mockSetFailed).toHaveBeenCalledWith(expect.stringContaining('api-key'));
+    expect(mockReviewPipeline).not.toHaveBeenCalled();
   });
 
   it('empty diff: sets output status=SKIPPED without calling reviewPipeline', async () => {

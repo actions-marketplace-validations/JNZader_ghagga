@@ -1,9 +1,9 @@
 {
   "name": "ghagga-core",
-  "version": "3.3.0",
+  "version": "3.9.0",
   "private": false,
   "type": "module",
-  "description": "Core review engine for GHAGGA — AI-powered multi-agent code reviewer",
+  "description": "Core review engine for GHAGGA \u2014 AI-powered multi-agent code reviewer",
   "author": "JNZader",
   "license": "MIT",
   "repository": {
@@ -25,7 +25,7 @@
     "github"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.22.2"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -45,28 +45,29 @@
     "typecheck": "tsc --noEmit -p tsconfig.scripts.json",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
+    "test:security-fp": "vitest run src/security/fp-eval/fp-eval.test.ts",
     "test:watch": "vitest",
     "test:mutate": "stryker run",
     "clean": "rm -rf dist",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@ai-sdk/openai": "^4.0.8",
-    "@ai-sdk/openai-compatible": "^3.0.5",
-    "@bufbuild/protobuf": "^2.10.1",
-    "@cursorless/tree-sitter-wasms": "^0.9.0",
-    "@scip-code/scip": "^0.9.0",
-    "ai": "^7.0.22",
+    "@ai-sdk/openai": "^4.0.130",
+    "@ai-sdk/openai-compatible": "^3.0.100",
+    "@bufbuild/protobuf": "^2.17.0",
+    "@cursorless/tree-sitter-wasms": "^0.14.0",
+    "@scip-code/scip": "^0.10.0",
+    "ai": "^7.1.1",
     "fts5-sql-bundle": "^1.0.2",
-    "minimatch": "^10.2.5",
-    "web-tree-sitter": "^0.26.11",
-    "zod": "^4.4.3"
+    "minimatch": "^11.0.13",
+    "web-tree-sitter": "^0.27.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@stryker-mutator/core": "^9.6.1",
-    "@stryker-mutator/vitest-runner": "^9.6.1",
-    "@types/node": "^26.1.0",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.10"
+    "@stryker-mutator/core": "^10.2.0",
+    "@stryker-mutator/vitest-runner": "^10.2.0",
+    "@types/node": "^26.6.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

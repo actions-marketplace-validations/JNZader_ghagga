@@ -74,6 +74,7 @@ import { PostgresMemoryStorage } from '../memory/postgres.js';
 // re-validation (review.ts:66); `normalizeLegacyProvider` remaps stale/legacy
 // provider strings to the 3-variant v3 set (review.ts:277). Importing them keeps
 // triage and review on a single source of truth for outbound-URL trust.
+import { collectIssueCodeEvidence } from './issue-code-evidence.js';
 import { normalizeLegacyProvider, revalidateGatewayChain } from './review.js';
 
 const logger = rootLogger.child({ module: 'issue-analysis-queue' });
@@ -161,7 +162,7 @@ export interface IssueAnalysisJobData {
 export const issueAnalysisQueue = new Queue<IssueAnalysisJobData, unknown, string>(
   'issue-analysis',
   {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    // biome-ignore lint/suspicious/noExplicitAny: bullmq ConnectionOptions vs our Redis connection shim — accepted cast
     connection: redisConnection as any,
     defaultJobOptions: {
       attempts: 3,
@@ -288,6 +289,7 @@ function buildRuntimeChain(
   model: string;
   apiKey: string;
   gatewayUrl?: string;
+  baseUrl?: string;
   cliModel?: string;
 }[] {
   if (!dbChain || dbChain.length === 0) return [];
@@ -296,6 +298,7 @@ function buildRuntimeChain(
     model: string;
     apiKey: string;
     gatewayUrl?: string;
+    baseUrl?: string;
     cliModel?: string;
   }[] = [];
   for (const entry of dbChain) {
@@ -313,6 +316,7 @@ function buildRuntimeChain(
       model: string;
       apiKey: string;
       gatewayUrl?: string;
+      baseUrl?: string;
       cliModel?: string;
     } = {
       // Normalise legacy/stale provider strings (review.ts parity) — never an
@@ -322,6 +326,7 @@ function buildRuntimeChain(
       apiKey,
     };
     if (entry.gatewayUrl) runtime.gatewayUrl = entry.gatewayUrl;
+    if (entry.baseUrl) runtime.baseUrl = entry.baseUrl;
     if (entry.cliModel) runtime.cliModel = entry.cliModel;
     mapped.push(runtime);
   }
@@ -343,6 +348,7 @@ function resolveTriageGenerateFn(
     model: string;
     apiKey: string;
     gatewayUrl?: string;
+    baseUrl?: string;
     cliModel?: string;
   }[],
 ): { generateFn: GenerateTextFn; provider: LLMProvider; model: string; apiKey: string } | null {
@@ -576,12 +582,39 @@ async function processIssueAnalysis(job: Job<IssueAnalysisJobData>): Promise<Iss
       const comments = (data.comments ?? []).slice(0, MAX_ISSUE_COMMENTS);
       const memoryContext = buildMemoryContextFromDedup(dedup);
 
+      // Code-in-evidence (best-effort): fetch the source the issue references so
+      // triage can weigh the claim against real code. Any failure degrades to
+      // text-only — it NEVER blocks triage. The fetched (attacker-influenceable)
+      // bytes are passed as the dedicated `sourceCode` input below, which
+      // runIssueTriage fences as untrusted DATA via wrapUntrustedSourceCode
+      // (<SOURCE_CODE>) — NOT the memory channel.
+      let codeContext = '';
+      try {
+        const issueText = [data.issueTitle, data.issueBody, ...comments.map((c) => c.body)].join(
+          '\n',
+        );
+        codeContext = await collectIssueCodeEvidence({
+          installationId,
+          repoFullName,
+          issueText,
+          log,
+        });
+      } catch (err) {
+        log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'code-evidence collection threw; triaging text-only',
+        );
+      }
       const result = await runIssueTriage({
         issueTitle: data.issueTitle,
         issueBody: data.issueBody,
         labels: data.labels,
         comments,
         memoryContext,
+        // Referenced source goes in its OWN fenced input (BL-TRIAGE-CODE-FENCE),
+        // not folded into memoryContext — so the model verifies the claim against
+        // it instead of being told to discount it.
+        sourceCode: codeContext || null,
         provider: resolved.provider,
         model: resolved.model,
         apiKey: resolved.apiKey,
@@ -700,11 +733,16 @@ export function createIssueAnalysisWorker(
   concurrency = 3,
 ): Worker<IssueAnalysisJobData, unknown, string> {
   return new Worker<IssueAnalysisJobData, unknown, string>('issue-analysis', processIssueAnalysis, {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    // biome-ignore lint/suspicious/noExplicitAny: bullmq ConnectionOptions vs our Redis connection shim — accepted cast
     connection: redisConnection as any,
     concurrency,
     lockDuration: 300_000, // 5 min — CLI-bridge triage can take ~100s
   });
+}
+
+/** Close the API-owned issue-analysis queue before its Redis clients are closed. */
+export async function closeIssueAnalysisQueue(): Promise<void> {
+  await issueAnalysisQueue.close();
 }
 
 export default issueAnalysisQueue;

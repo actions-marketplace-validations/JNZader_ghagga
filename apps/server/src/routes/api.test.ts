@@ -137,6 +137,14 @@ vi.mock('../github/runner.js', () => ({
   injectWorkflow: (...args: unknown[]) => mockInjectWorkflow(...args),
 }));
 
+// Mock the digest scheduler hooks (nightly-health-digest): the settings routes
+// lazy-import this module after a successful upsert — keep these tests Redis-free.
+vi.mock('../queues/digest.js', () => ({
+  digestQueue: {},
+  reconcileDigestSchedulerForRepo: vi.fn(),
+  reconcileDigestSchedulersForInstallation: vi.fn(),
+}));
+
 // Mock GitHub client
 const mockGetInstallationToken = vi.fn();
 
@@ -504,6 +512,37 @@ describe('GET /api/reviews', () => {
       findings: [],
       createdAt: '2026-01-01T00:00:00.000Z',
       coverageComplete: false,
+    });
+  });
+
+  it('passes INCONCLUSIVE status through verbatim in the API response', async () => {
+    mockGetRepoByFullName.mockResolvedValueOnce(FAKE_REPO);
+    const inconclusiveRow = fakeDbReviewRow({
+      id: 100,
+      prNumber: 43,
+      status: 'INCONCLUSIVE' as const,
+      summary: 'Reviewers did not converge on a verdict.',
+      metadata: { mode: 'consensus' },
+    });
+    mockGetReviewsByRepoId.mockResolvedValueOnce([inconclusiveRow]);
+    mockCountReviewsByRepoId.mockResolvedValueOnce(1);
+
+    const app = createApp();
+    const res = await app.request('/api/reviews?repo=owner/repo');
+
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.data).toHaveLength(1);
+    expect(json.data[0].status).toBe('INCONCLUSIVE');
+    expect(json.data[0]).toEqual({
+      id: 100,
+      repo: 'owner/repo',
+      prNumber: 43,
+      status: 'INCONCLUSIVE',
+      mode: 'simple',
+      summary: 'Reviewers did not converge on a verdict.',
+      findings: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
     });
   });
 });
@@ -1578,6 +1617,63 @@ describe('PUT /api/settings', () => {
     expect(updates.settings.ignorePatterns).toEqual(['*.md', '*.txt']);
   });
 
+  it('persists an openai-compatible entry with a public base URL and encrypts the key', async () => {
+    mockGetRepoByFullName.mockResolvedValueOnce(FAKE_REPO);
+    mockUpdateRepoSettings.mockResolvedValueOnce(undefined);
+
+    const app = createApp();
+    const res = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        repoFullName: 'owner/repo',
+        providerChain: [
+          {
+            provider: 'openai-compatible',
+            model: 'vendor/model',
+            apiKey: 'sk-compat-secret',
+            baseUrl: 'https://8.8.8.8/v1',
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(mockEncrypt).toHaveBeenCalledWith('sk-compat-secret');
+    const updates = mockUpdateRepoSettings.mock.calls[0]?.[2];
+    expect(updates.providerChain[0].provider).toBe('openai-compatible');
+    expect(updates.providerChain[0].baseUrl).toBe('https://8.8.8.8/v1');
+    expect(updates.providerChain[0].encryptedApiKey).toBe('encrypted-sk-compat-secret');
+    expect(updates.providerChain[0].apiKey).toBeUndefined();
+  });
+
+  it('rejects persisting an openai-compatible entry with a private base URL', async () => {
+    mockGetRepoByFullName.mockResolvedValueOnce(FAKE_REPO);
+
+    const app = createApp();
+    const res = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        repoFullName: 'owner/repo',
+        providerChain: [
+          {
+            provider: 'openai-compatible',
+            model: 'local',
+            apiKey: 'sk-compat-secret',
+            baseUrl: 'http://127.0.0.1:1234/v1',
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    const json = await res.json();
+    expect(json.message).toBe('Base URL not allowed');
+    expect(JSON.stringify(json)).not.toContain('sk-compat-secret');
+    expect(mockUpdateRepoSettings).not.toHaveBeenCalled();
+  });
+
   it('rejects persisting a gateway entry with a private gatewayUrl (SSRF guard)', async () => {
     mockGetRepoByFullName.mockResolvedValueOnce(FAKE_REPO);
 
@@ -2120,6 +2216,29 @@ describe('POST /api/providers/validate', () => {
   });
 
   // ── SSRF guard on gateway health check ──
+
+  it('rejects a private openai-compatible base URL without fetching it', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    const app = createApp();
+    const res = await app.request('/api/providers/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'openai-compatible',
+        baseUrl: 'http://169.254.169.254/v1',
+        apiKey: 'sk-compat-secret',
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.valid).toBe(false);
+    expect(json.error).toBe('Base URL not allowed');
+    expect(JSON.stringify(json)).not.toContain('sk-compat-secret');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
 
   it('rejects a private gateway URL without fetching it (SSRF guard)', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');

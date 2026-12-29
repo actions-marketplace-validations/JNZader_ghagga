@@ -14,9 +14,14 @@ vi.mock('./agents/simple.js', () => ({
   runSimpleReview: vi.fn(),
 }));
 
-vi.mock('./graph/blast-radius.js', () => ({
-  computeBlastRadius: vi.fn(),
-}));
+// Partial mock (graph-context-retrieval): computeBlastRadius stays mocked
+// (blast-radius assertions pin its outputs); buildReverseIndex passes
+// through the REAL implementation — the graph-neighborhood step consumes
+// it (graph/neighbors.ts) and must not see an undefined export.
+vi.mock('./graph/blast-radius.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./graph/blast-radius.js')>();
+  return { ...actual, computeBlastRadius: vi.fn() };
+});
 
 // Partial mock (real impl by default): the warn-only coverage test below
 // forces ONE buildCallChainFromDiff throw via mockImplementationOnce.
@@ -211,6 +216,46 @@ describe('reviewPipeline', () => {
   // ── Mode Dispatch ─────────────────────────────────────────
 
   describe('mode dispatch', () => {
+    it('groq review errors reject the pipeline', async () => {
+      (runSimpleReview as MockedFunction<typeof runSimpleReview>).mockRejectedValueOnce(
+        new Error('Groq 401'),
+      );
+      await expect(
+        reviewPipeline(
+          makeInput({ provider: 'groq', model: 'openai/gpt-oss-120b', apiKey: 'gsk_test' }),
+        ),
+      ).rejects.toThrow('Groq 401');
+    });
+
+    it('openai-compatible review errors reject the pipeline', async () => {
+      (runSimpleReview as MockedFunction<typeof runSimpleReview>).mockRejectedValueOnce(
+        new Error('provider 401'),
+      );
+      await expect(
+        reviewPipeline(
+          makeInput({
+            provider: 'openai-compatible',
+            model: 'vendor/model',
+            apiKey: 'sk-test',
+            openaiCompatibleBaseUrl: 'https://api.example.com/v1',
+          }),
+        ),
+      ).rejects.toThrow('provider 401');
+    });
+
+    it('openai-compatible without a base URL fails before the agent runs', async () => {
+      await expect(
+        reviewPipeline(
+          makeInput({
+            provider: 'openai-compatible',
+            model: 'vendor/model',
+            apiKey: 'sk-test',
+          }),
+        ),
+      ).rejects.toThrow('openai-compatible provider requires a base URL');
+      expect(runSimpleReview).not.toHaveBeenCalled();
+    });
+
     it('dispatches to simple agent in simple mode', async () => {
       await reviewPipeline(makeInput({ mode: 'simple' }));
       expect(runSimpleReview).toHaveBeenCalledOnce();
@@ -275,6 +320,54 @@ describe('reviewPipeline', () => {
       expect(result.findings).toHaveLength(1);
       expect(result.findings[0]?.source).toBe('semgrep');
       expect(result.findings[0]?.message).toBe('SQL injection');
+    });
+
+    it('appends sibling variants after a confirmed high security finding', async () => {
+      const siblingDiff = `diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,2 +1,3 @@
+ export function runA(input: string) {
++  return eval(input);
+ }
+diff --git a/src/b.ts b/src/b.ts
+--- a/src/b.ts
++++ b/src/b.ts
+@@ -1,2 +1,3 @@
+ export function runB(input: string) {
++  return eval(input);
+ }
+`;
+      (runSimpleReview as MockedFunction<typeof runSimpleReview>).mockResolvedValueOnce({
+        ...SIMPLE_RESULT,
+        status: 'NEEDS_HUMAN_REVIEW',
+        findings: [
+          {
+            id: 'security-001',
+            severity: 'high',
+            category: 'security',
+            vulnerabilityType: 'injection',
+            file: 'src/a.ts',
+            line: 2,
+            message: 'Untrusted input reaches `eval()`',
+            source: 'ai',
+            securityTrace: {
+              source: { file: 'src/a.ts', line: 1 },
+              path: { file: 'src/a.ts', line: 2 },
+              missingGuard: { file: 'src/a.ts', line: 2 },
+              sink: { file: 'src/a.ts', line: 2 },
+            },
+          },
+        ],
+      });
+
+      const result = await reviewPipeline(makeInput({ diff: siblingDiff }));
+      const variants = result.findings.filter((finding) => finding.source === 'variant-search');
+      expect(variants).toHaveLength(1);
+      expect(variants[0]?.file).toBe('src/b.ts');
+      expect(variants[0]?.line).toBe(2);
+      expect(variants[0]?.message).toContain('Unverified variant of security-001 (injection)');
+      expect(variants[0]?.severity).toBe('medium');
     });
 
     it('tracks toolsRun and toolsSkipped correctly', async () => {
@@ -379,6 +472,172 @@ index 1234567..abcdefg 100644
         }),
       ]);
       expect(result.semanticDiff?.summary).toBe('1 function added');
+    });
+
+    it('flags production hunks with no corresponding test changes', async () => {
+      const result = await reviewPipeline(makeInput());
+      expect(result.untestedHunks).toBeDefined();
+      expect(result.untestedHunks?.files).toEqual(['src/index.ts']);
+      expect(result.untestedHunks?.hunks.length).toBeGreaterThan(0);
+    });
+
+    it('omits security coverage on a trivial diff with no applicable classes', async () => {
+      const result = await reviewPipeline(makeInput());
+      expect(result.securityCoverage).toBeUndefined();
+    });
+
+    it('attaches security coverage when the diff matches vulnerability classes', async () => {
+      const diff = `diff --git a/src/auth/jwt.ts b/src/auth/jwt.ts
+--- a/src/auth/jwt.ts
++++ b/src/auth/jwt.ts
+@@ -1,3 +1,4 @@
++import jwt from 'jsonwebtoken';
++const token = jwt.sign(payload, signingKey);
+`;
+      const result = await reviewPipeline(makeInput({ diff }));
+      expect(result.securityCoverage).toBeDefined();
+      expect(result.securityCoverage?.applicable).toBe(true);
+      expect(result.securityCoverage?.evaluated).toEqual(expect.arrayContaining(['jwt']));
+      expect(result.securityCoverage?.notApplicable).toContain('llm');
+    });
+
+    it('runs AISVS and marks llm evaluated when the diff touches LLM code', async () => {
+      const diff = `diff --git a/src/chat.ts b/src/chat.ts
+--- a/src/chat.ts
++++ b/src/chat.ts
+@@ -1,2 +1,4 @@
++import OpenAI from 'openai';
++const systemPrompt = \`You are helpful. User said: \${req.body.message}\`;
+`;
+      const result = await reviewPipeline(makeInput({ diff }));
+      expect(result.metadata.toolsRun).toContain('aisvs');
+      expect(result.findings.some((finding) => finding.source === 'aisvs')).toBe(true);
+      expect(
+        result.findings.some(
+          (finding) => finding.vulnerabilityType === 'llm' && finding.category === 'security',
+        ),
+      ).toBe(true);
+      expect(result.securityCoverage?.evaluated).toEqual(expect.arrayContaining(['llm']));
+    });
+
+    it('does not run AISVS on a non-AI diff', async () => {
+      const result = await reviewPipeline(makeInput());
+      expect(result.metadata.toolsRun).not.toContain('aisvs');
+      expect(result.findings.some((finding) => finding.source === 'aisvs')).toBe(false);
+    });
+
+    it('does not flag production hunks when a matching test file changed', async () => {
+      const diff = `diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -1,3 +1,4 @@
+ const x = 1;
++const y = 2;
+ export default x;
+diff --git a/src/index.test.ts b/src/index.test.ts
+--- a/src/index.test.ts
++++ b/src/index.test.ts
+@@ -1 +1,2 @@
+ test('x', () => {})
++test('y', () => {})
+`;
+      const result = await reviewPipeline(makeInput({ diff }));
+      expect(result.untestedHunks).toBeUndefined();
+    });
+
+    it('injects untested-hunk context into the agent checklist channel', async () => {
+      await reviewPipeline(makeInput());
+      expect(runSimpleReview).toHaveBeenCalledWith(
+        expect.objectContaining({
+          checklistContext: expect.stringContaining('## Untested production hunks'),
+        }),
+      );
+    });
+
+    it('injects stack-filtered negative security memory into the review prompt', async () => {
+      const storage = {
+        searchObservations: vi.fn().mockResolvedValue([]),
+        saveObservation: vi.fn(),
+        createSession: vi.fn(),
+        endSession: vi.fn(),
+        close: vi.fn(),
+        listObservations: vi.fn().mockResolvedValue([
+          {
+            id: 1,
+            type: 'negative_pattern',
+            title: '[NEGATIVE_PATTERN] [typescript] injection',
+            content: [
+              'kind: negative_pattern',
+              'stack: typescript',
+              'vulnerabilityClass: injection',
+              'ruleId: injection:sql-concat',
+              'pattern: SQL concat in query helper',
+              'reason: parameterized queries already wrap this path',
+              'source: refutation',
+            ].join('\n'),
+            filePaths: [],
+            severity: 'info',
+            project: 'test/repo',
+            topicKey: 'negative_pattern:typescript',
+            revisionCount: 1,
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          },
+          {
+            id: 2,
+            type: 'negative_pattern',
+            title: '[NEGATIVE_PATTERN] [python] injection',
+            content: [
+              'kind: negative_pattern',
+              'stack: python',
+              'vulnerabilityClass: injection',
+              'ruleId: injection:yaml-load',
+              'pattern: yaml.load without Loader',
+              'reason: safe loader already set',
+              'source: dismissal',
+            ].join('\n'),
+            filePaths: [],
+            severity: 'info',
+            project: 'test/repo',
+            topicKey: 'negative_pattern:python',
+            revisionCount: 1,
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          },
+        ]),
+        getObservation: vi.fn(),
+        deleteObservation: vi.fn(),
+        getStats: vi.fn(),
+        clearObservations: vi.fn(),
+      };
+
+      await reviewPipeline(
+        makeInput({
+          settings: {
+            enableSemgrep: false,
+            enableTrivy: false,
+            enableCpd: false,
+            enableMemory: true,
+            customRules: [],
+            ignorePatterns: [],
+            reviewLevel: 'normal',
+          },
+          memoryStorage: storage as never,
+        }),
+      );
+
+      expect(runSimpleReview).toHaveBeenCalledWith(
+        expect.objectContaining({
+          checklistContext: expect.stringContaining(
+            'Previously dismissed security patterns for this stack',
+          ),
+        }),
+      );
+      const agentArgs = (runSimpleReview as MockedFunction<typeof runSimpleReview>).mock
+        .calls[0]![0];
+      expect(agentArgs.checklistContext).toContain('[typescript] injection');
+      expect(agentArgs.checklistContext).not.toContain('[python]');
+      expect(agentArgs.checklistContext).toContain('concrete, distinct exploitability evidence');
     });
 
     it('early-return SKIPPED (all files filtered) carries NO semanticDiff', async () => {
@@ -775,17 +1034,20 @@ index 1234567..abcdefg 100644
       ['NaN', Number.NaN],
       ['Infinity', Number.POSITIVE_INFINITY],
       ['fractional', 1.5],
-    ])('rejects reviewConcurrency = %s at the boundary (no infinite loop)', async (_label, value) => {
-      await expect(
-        reviewPipeline(
-          makeInput({
-            mode: 'workflow',
-            // biome-ignore lint/suspicious/noExplicitAny: exercising invalid runtime input
-            settings: settingsWith({ reviewConcurrency: value }) as any,
-          }),
-        ),
-      ).rejects.toThrow('reviewConcurrency must be a finite integer >= 1');
-    });
+    ])(
+      'rejects reviewConcurrency = %s at the boundary (no infinite loop)',
+      async (_label, value) => {
+        await expect(
+          reviewPipeline(
+            makeInput({
+              mode: 'workflow',
+              // biome-ignore lint/suspicious/noExplicitAny: exercising invalid runtime input
+              settings: settingsWith({ reviewConcurrency: value }) as any,
+            }),
+          ),
+        ).rejects.toThrow('reviewConcurrency must be a finite integer >= 1');
+      },
+    );
 
     it('rejects a negative reviewDelayMs at the boundary', async () => {
       await expect(

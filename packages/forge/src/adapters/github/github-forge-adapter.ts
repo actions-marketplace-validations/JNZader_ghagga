@@ -13,9 +13,9 @@
  *   new GitHubForgeAdapter({ client, token, owner, repo })
  *
  * CAPABILITIES: reactions ✅, graphRead ✅ (both methods co-present),
- * inlineComments ❌ (GitHub inline review is deferred — no `publishInline`).
- * The `capabilities` field is a HINT only (R-CAPABILITY): callers guard optional
- * methods by method-presence, never by these flags.
+ * inlineComments ✅ only when the injected client implements
+ * `listPullReviewComments` and `createPullReviewComment`. Callers guard by
+ * method-presence (`publishInline` in adapter), never by the capability flag.
  *
  * COMMENT IDs: this adapter returns PLAIN GitHub-native numeric ids (number /
  * number[]). Boxing into {@link CommentId} happens caller-LOCAL in review.ts.
@@ -24,12 +24,22 @@
  */
 
 import type { DependencyGraph, GraphMetadata } from 'ghagga-core';
+import { githubCommentId } from '../../comment-id.js';
 import { ForgeAuthError, getErrorStatus } from '../../errors.js';
 import type {
+  DigestPublicationCapable,
+  ExplanationCommentLookup,
+  ExplanationCommentRef,
+  ExplanationPublicationCapable,
+  ExplanationSnapshotCapable,
+  FileReadCapable,
   ForgeAdapterBase,
   GraphReadCapable,
+  InlineCapable,
+  InlineComment,
   ReactionCapable,
   ReactionKind,
+  SearchCapable,
 } from '../../ports/forge-adapter.js';
 import { REACTION_KIND } from '../../ports/forge-adapter.js';
 import type {
@@ -40,12 +50,25 @@ import type {
   CommentMarker,
   Commit,
   ForgeCapabilities,
+  PublishFailure,
+  PublishReport,
   RepoRef,
   UnifiedDiff,
   UpsertSummaryResult,
 } from '../../types.js';
 import { ACTOR_KIND } from '../../types.js';
-import type { GitHubClientPort, GitHubReactionContent } from './github-client-port.js';
+import type {
+  GitHubClientPort,
+  GitHubReactionContent,
+  GitHubRevisionPinnedSnapshot,
+} from './github-client-port.js';
+
+/** Stable installation/repository binding required before explanation seams exist. */
+export interface GitHubExplanationBinding {
+  readonly forgeInstance: string;
+  readonly installationId: string;
+  readonly repositoryId: string;
+}
 
 /** Construction options for {@link GitHubForgeAdapter}. */
 export interface GitHubForgeAdapterDeps {
@@ -57,6 +80,11 @@ export interface GitHubForgeAdapterDeps {
   owner: string;
   /** Repository name. */
   repo: string;
+  /**
+   * Optional stable identity binding for PR-native explanation seams. Legacy
+   * review callers omit it and receive no explanation methods at runtime.
+   */
+  explanationBinding?: GitHubExplanationBinding;
 }
 
 /** Maps a canonical {@link ReactionKind} to the GitHub reaction content string. */
@@ -89,27 +117,75 @@ function toNativeCommentId(commentId: CommentId): number {
  * GitHub implementation of the forge adapter.
  *
  * Implements the mandatory base plus the reaction and graph-read capabilities.
- * Deliberately does NOT implement {@link InlineCapable} (GitHub inline review
- * deferred), so `publishInline` is ABSENT — callers guarding by method-presence
- * will skip inline publishing cleanly.
+ * {@link InlineCapable.publishInline} is attached only when the client can
+ * list and create pull-review comments. Critical and high selection happens
+ * in the caller; this method posts the batch it is given and skips a comment
+ * whose marker is already on the pull request.
  */
-export class GitHubForgeAdapter implements ForgeAdapterBase, ReactionCapable, GraphReadCapable {
-  readonly capabilities: ForgeCapabilities = {
-    reactions: true,
-    inlineComments: false,
-    graphRead: true,
-  };
+export class GitHubForgeAdapter
+  implements
+    ForgeAdapterBase,
+    ReactionCapable,
+    GraphReadCapable,
+    FileReadCapable,
+    SearchCapable,
+    DigestPublicationCapable
+{
+  readonly capabilities: ForgeCapabilities;
 
   readonly #client: GitHubClientPort;
   readonly #token: string;
   readonly #owner: string;
   readonly #repo: string;
+  readonly #explanationBinding?: GitHubExplanationBinding;
+
+  /** Present only when the injected client and stable binding prove this seam. */
+  declare readonly fetchExplanationSnapshot?: ExplanationSnapshotCapable['fetchExplanationSnapshot'];
+  /** Present only when all exact-owner publication delegates are available. */
+  declare readonly lookupExplanationComment?: ExplanationPublicationCapable['lookupExplanationComment'];
+  /** Present only when all exact-owner publication delegates are available. */
+  declare readonly createExplanationComment?: ExplanationPublicationCapable['createExplanationComment'];
+  /** Present only when all exact-owner publication delegates are available. */
+  declare readonly updateExplanationComment?: ExplanationPublicationCapable['updateExplanationComment'];
+  /** Present only when the client can list and create pull-review comments. */
+  declare readonly publishInline?: InlineCapable['publishInline'];
 
   constructor(deps: GitHubForgeAdapterDeps) {
     this.#client = deps.client;
     this.#token = deps.token;
     this.#owner = deps.owner;
     this.#repo = deps.repo;
+    this.#explanationBinding = deps.explanationBinding;
+
+    const inlineReady =
+      typeof this.#client.listPullReviewComments === 'function' &&
+      typeof this.#client.createPullReviewComment === 'function';
+    this.capabilities = {
+      reactions: true,
+      inlineComments: inlineReady,
+      graphRead: true,
+    };
+    if (inlineReady) {
+      this.publishInline = (ref, comments) => this.#publishInline(ref, comments);
+    }
+
+    if (this.#explanationBinding && this.#client.fetchRevisionPinnedSnapshot) {
+      this.fetchExplanationSnapshot = (identity, ref) =>
+        this.#fetchExplanationSnapshot(identity, ref);
+    }
+
+    if (
+      this.#explanationBinding &&
+      this.#client.findExplanationComment &&
+      this.#client.createExplanationComment &&
+      this.#client.updateExplanationComment
+    ) {
+      this.lookupExplanationComment = (reference) => this.#lookupExplanationComment(reference);
+      this.createExplanationComment = (reference, body) =>
+        this.#createExplanationComment(reference, body);
+      this.updateExplanationComment = (reference, commentId, body) =>
+        this.#updateExplanationComment(reference, commentId, body);
+    }
   }
 
   /**
@@ -138,6 +214,257 @@ export class GitHubForgeAdapter implements ForgeAdapterBase, ReactionCapable, Gr
       }
       throw error;
     }
+  }
+
+  #matchesExplanationBinding(identity: {
+    forgeInstance: string;
+    installationId: string;
+    repositoryId: string;
+  }): boolean {
+    const binding = this.#explanationBinding;
+    return (
+      binding !== undefined &&
+      identity.forgeInstance === binding.forgeInstance &&
+      identity.installationId === binding.installationId &&
+      identity.repositoryId === binding.repositoryId
+    );
+  }
+
+  #validateExplanationReference(reference: ExplanationCommentRef): void {
+    if (
+      !this.#matchesExplanationBinding(reference) ||
+      reference.changeRequest.repo.nativeId !== reference.repositoryId ||
+      reference.changeRequest.repo.kind !== 'github' ||
+      !Number.isSafeInteger(reference.changeRequest.iid) ||
+      reference.changeRequest.iid < 1 ||
+      reference.ownerId.length === 0 ||
+      reference.invocationId.length === 0 ||
+      (reference.channel !== 'progress' && reference.channel !== 'answer')
+    ) {
+      throw new TypeError('GitHubForgeAdapter explanation comment reference is not exactly bound');
+    }
+  }
+
+  #sameExplanationReference(left: ExplanationCommentRef, right: ExplanationCommentRef): boolean {
+    return (
+      left.forgeInstance === right.forgeInstance &&
+      left.installationId === right.installationId &&
+      left.repositoryId === right.repositoryId &&
+      left.changeRequest.repo.kind === right.changeRequest.repo.kind &&
+      left.changeRequest.repo.nativeId === right.changeRequest.repo.nativeId &&
+      left.changeRequest.iid === right.changeRequest.iid &&
+      left.changeRequest.globalId === right.changeRequest.globalId &&
+      left.ownerId === right.ownerId &&
+      left.channel === right.channel &&
+      left.invocationId === right.invocationId
+    );
+  }
+
+  #snapshotFailure(kind: 'STALE' | 'INVALID', reason: string) {
+    return { kind, reason } as const;
+  }
+
+  #isCompleteSnapshot(snapshot: GitHubRevisionPinnedSnapshot): boolean {
+    if (
+      snapshot.baseSha.length === 0 ||
+      snapshot.diff.length === 0 ||
+      snapshot.files.length === 0
+    ) {
+      return false;
+    }
+    const paths = new Set<string>();
+    return snapshot.files.every((file) => {
+      if (file.path.length === 0 || typeof file.content !== 'string' || paths.has(file.path)) {
+        return false;
+      }
+      paths.add(file.path);
+      return true;
+    });
+  }
+
+  async #fetchExplanationSnapshot(
+    identity: Parameters<ExplanationSnapshotCapable['fetchExplanationSnapshot']>[0],
+    ref: ChangeRequestRef,
+  ): ReturnType<ExplanationSnapshotCapable['fetchExplanationSnapshot']> {
+    if (
+      !this.#matchesExplanationBinding(identity) ||
+      identity.repositoryId !== ref.repo.nativeId ||
+      identity.pullRequestNumber !== ref.iid ||
+      identity.requestedHeadSha.length === 0 ||
+      !Number.isSafeInteger(ref.iid) ||
+      ref.iid < 1
+    ) {
+      return this.#snapshotFailure(
+        'INVALID',
+        'Explanation identity is not bound to this change request',
+      );
+    }
+
+    const fetchSnapshot = this.#client.fetchRevisionPinnedSnapshot;
+    if (!fetchSnapshot) {
+      return this.#snapshotFailure('INVALID', 'Revision-pinned snapshot capability is unavailable');
+    }
+    const snapshot = await this.#mapAuth(() =>
+      fetchSnapshot(this.#owner, this.#repo, ref.iid, identity.requestedHeadSha, this.#token),
+    );
+    if (!snapshot) {
+      return this.#snapshotFailure('INVALID', 'Revision-pinned snapshot is missing');
+    }
+    if (snapshot.headSha !== identity.requestedHeadSha) {
+      return this.#snapshotFailure('STALE', 'Requested head SHA is superseded');
+    }
+    if (snapshot.repositoryId !== identity.repositoryId || !this.#isCompleteSnapshot(snapshot)) {
+      return this.#snapshotFailure(
+        'INVALID',
+        'Revision-pinned snapshot is incomplete or mismatched',
+      );
+    }
+    return {
+      kind: 'SNAPSHOT',
+      snapshot: {
+        repositoryId: snapshot.repositoryId,
+        baseSha: snapshot.baseSha,
+        headSha: snapshot.headSha,
+        diff: snapshot.diff,
+        files: snapshot.files,
+      },
+    };
+  }
+
+  async #lookupExplanationComment(
+    reference: ExplanationCommentRef,
+  ): ReturnType<ExplanationPublicationCapable['lookupExplanationComment']> {
+    this.#validateExplanationReference(reference);
+    const findComment = this.#client.findExplanationComment;
+    if (!findComment) {
+      throw new TypeError('GitHubForgeAdapter explanation publication capability is unavailable');
+    }
+    const lookup = await this.#mapAuth(() =>
+      findComment(this.#owner, this.#repo, reference.changeRequest.iid, reference, this.#token),
+    );
+    if (lookup.kind === 'FOUND') {
+      if (
+        !this.#sameExplanationReference(reference, lookup.reference) ||
+        lookup.commentId.kind !== 'github:issue-comment' ||
+        !Number.isSafeInteger(lookup.commentId.raw)
+      ) {
+        return { kind: 'INCOMPLETE', reason: 'Explanation comment ownership is unprovable' };
+      }
+    }
+    return lookup as ExplanationCommentLookup;
+  }
+
+  async #createExplanationComment(
+    reference: ExplanationCommentRef,
+    body: string,
+  ): Promise<CommentId> {
+    this.#validateExplanationReference(reference);
+    const createComment = this.#client.createExplanationComment;
+    if (!createComment) {
+      throw new TypeError('GitHubForgeAdapter explanation publication capability is unavailable');
+    }
+    const created = await this.#mapAuth(() =>
+      createComment(
+        this.#owner,
+        this.#repo,
+        reference.changeRequest.iid,
+        reference,
+        body,
+        this.#token,
+      ),
+    );
+    if (!Number.isSafeInteger(created?.id)) {
+      throw new TypeError(
+        'GitHubForgeAdapter.createExplanationComment: client returned no numeric id',
+      );
+    }
+    return { kind: 'github:issue-comment', raw: created.id };
+  }
+
+  async #updateExplanationComment(
+    reference: ExplanationCommentRef,
+    commentId: CommentId,
+    body: string,
+  ): Promise<void> {
+    this.#validateExplanationReference(reference);
+    const updateComment = this.#client.updateExplanationComment;
+    if (!updateComment) {
+      throw new TypeError('GitHubForgeAdapter explanation publication capability is unavailable');
+    }
+    await this.#mapAuth(() =>
+      updateComment(
+        this.#owner,
+        this.#repo,
+        toNativeCommentId(commentId),
+        reference,
+        body,
+        this.#token,
+      ),
+    );
+  }
+
+  // ─── Digest publication (nightly-health-digest T2.3) ──────────
+
+  /** Guard: digest verbs are GitHub-native — refuse a non-GitHub RepoRef loudly. */
+  #assertDigestRepo(repo: RepoRef): void {
+    if (repo.kind !== 'github') {
+      throw new TypeError(
+        `GitHubForgeAdapter digest verbs require a github RepoRef (got kind=${String(repo.kind)})`,
+      );
+    }
+  }
+
+  async createDigestIssue(repo: RepoRef, title: string, body: string): Promise<{ number: number }> {
+    this.#assertDigestRepo(repo);
+    const createIssue = this.#client.createIssue;
+    if (!createIssue) {
+      throw new TypeError('GitHubForgeAdapter digest publication capability is unavailable');
+    }
+    const created = await this.#mapAuth(() =>
+      createIssue(this.#owner, this.#repo, { title, body }, this.#token),
+    );
+    if (!Number.isSafeInteger(created?.number)) {
+      throw new TypeError(
+        'GitHubForgeAdapter.createDigestIssue: client returned no numeric issue number',
+      );
+    }
+    return { number: created.number };
+  }
+
+  async updateDigestIssue(repo: RepoRef, issueNumber: number, body: string): Promise<void> {
+    this.#assertDigestRepo(repo);
+    const updateIssue = this.#client.updateIssue;
+    if (!updateIssue) {
+      throw new TypeError('GitHubForgeAdapter digest publication capability is unavailable');
+    }
+    if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) {
+      throw new TypeError(
+        `GitHubForgeAdapter.updateDigestIssue: issue number is not a positive integer (${String(issueNumber)})`,
+      );
+    }
+    await this.#mapAuth(() =>
+      updateIssue(this.#owner, this.#repo, issueNumber, { body }, this.#token),
+    );
+  }
+
+  async findOpenDigestIssue(repo: RepoRef, title: string): Promise<{ number: number } | null> {
+    this.#assertDigestRepo(repo);
+    const findOpenIssueByTitle = this.#client.findOpenIssueByTitle;
+    if (!findOpenIssueByTitle) {
+      throw new TypeError('GitHubForgeAdapter digest publication capability is unavailable');
+    }
+    const found = await this.#mapAuth(() =>
+      findOpenIssueByTitle(this.#owner, this.#repo, title, this.#token),
+    );
+    if (found === null) {
+      return null;
+    }
+    if (!Number.isSafeInteger(found?.number) || found.number < 1) {
+      throw new TypeError(
+        'GitHubForgeAdapter.findOpenDigestIssue: client returned an invalid issue number',
+      );
+    }
+    return { number: found.number };
   }
 
   // ─── Base: reads ───────────────────────────────────────────────
@@ -282,6 +609,75 @@ export class GitHubForgeAdapter implements ForgeAdapterBase, ReactionCapable, Gr
     return { created: existing.latestId, deleted };
   }
 
+  /**
+   * Post inline review comments. A comment whose marker is already on the
+   * pull request is counted as posted and not created again. A failure of
+   * one comment (including GitHub 422 when the line is outside the diff)
+   * is recorded and the rest of the batch continues. The summary comment
+   * is a separate call and is not touched here.
+   */
+  async #publishInline(ref: ChangeRequestRef, comments: InlineComment[]): Promise<PublishReport> {
+    const list = this.#client.listPullReviewComments;
+    const create = this.#client.createPullReviewComment;
+    if (!list || !create) {
+      throw new TypeError('GitHubForgeAdapter.publishInline requires inline client methods');
+    }
+
+    const posted: PublishReport['posted'] = [];
+    const failed: PublishFailure[] = [];
+
+    let existing: Array<{ id: number; body: string }> = [];
+    try {
+      existing = await this.#mapAuth(() => list(this.#owner, this.#repo, ref.iid, this.#token));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        posted,
+        failed: comments.map((_, index) => ({ index, error: message })),
+      };
+    }
+
+    for (let index = 0; index < comments.length; index++) {
+      const comment = comments[index];
+      if (!comment) continue;
+      const marker = comment.body.match(/<!-- ghagga-inline:[^>]*-->/)?.[0];
+      const already = marker ? existing.find((item) => item.body.includes(marker)) : undefined;
+      if (already) {
+        posted.push(githubCommentId(already.id));
+        continue;
+      }
+      const commitId = comment.commitSha ?? comment.position?.headSha;
+      if (!commitId) {
+        failed.push({ index, error: 'inline comment is missing commitSha' });
+        continue;
+      }
+      try {
+        const created = await create(
+          this.#owner,
+          this.#repo,
+          ref.iid,
+          { body: comment.body, commitId, path: comment.path, line: comment.line },
+          this.#token,
+        );
+        if (created?.id == null) {
+          throw new TypeError('inline post returned no id (expected { id: number })');
+        }
+        posted.push(githubCommentId(created.id));
+      } catch (error) {
+        const status = getErrorStatus(error);
+        const authFailure = status === 401 || status === 403;
+        failed.push({
+          index,
+          error: error instanceof Error ? error.message : String(error),
+          ...(status != null ? { status } : {}),
+          ...(authFailure ? { authFailure: true } : {}),
+        });
+      }
+    }
+
+    return { posted, failed };
+  }
+
   // ─── ReactionCapable ───────────────────────────────────────────
 
   /**
@@ -322,6 +718,46 @@ export class GitHubForgeAdapter implements ForgeAdapterBase, ReactionCapable, Gr
    */
   async fetchGraphMetadata(_repo: RepoRef): Promise<GraphMetadata | null> {
     return this.#client.fetchGraphMetadata(this.#owner, this.#repo, this.#token);
+  }
+
+  // ─── FileReadCapable ────────────────────────────────────────────
+
+  /**
+   * Read one repo-relative file's contents at `ref`, or null if the path is not
+   * a file there. The path-traversal guard, size cap, file-vs-directory check,
+   * base64 decode, and 404→null all live INSIDE client.fetchFileContents — this
+   * adapter delegates with the adapter's fixed owner/repo (so `_repo` is unused,
+   * matching the graph methods). Wrapped in `#mapAuth` so a 401/403 from the
+   * Contents API reclassifies to `ForgeAuthError` — same P2 token-remint recovery
+   * every base read gets (the graph methods skip it only because the client
+   * swallows their auth failures to null; this one throws). Not exposed via the
+   * `capabilities` flags: consumers narrow by method-presence
+   * (`'fetchFileContents' in adapter`) per the R-CAPABILITY doctrine, which is
+   * authoritative over the informational flags.
+   */
+  async fetchFileContents(_repo: RepoRef, path: string, ref?: string): Promise<string | null> {
+    // Bridge the optional capability ref to the client's positional `ref`: '' is
+    // the client's "default branch" sentinel (Contents API omits ?ref).
+    return this.#mapAuth(() =>
+      this.#client.fetchFileContents(this.#owner, this.#repo, path, ref ?? '', this.#token),
+    );
+  }
+
+  // ─── SearchCapable ──────────────────────────────────────────────
+
+  /**
+   * Search the repo's code (default branch) for `term`. Throttle/rate-limit and
+   * other non-auth degradation all live INSIDE client.searchCode (it returns
+   * `[]` rather than throwing); this adapter delegates with the adapter's fixed
+   * owner/repo, wrapped in `#mapAuth` so a genuine 401/403 reclassifies to
+   * `ForgeAuthError` — same P2 token-remint recovery every other read gets. Not
+   * exposed via the `capabilities` flags: consumers narrow by method-presence
+   * (`'searchCode' in adapter`) per the R-CAPABILITY doctrine.
+   */
+  async searchCode(_repo: RepoRef, term: string, limit: number): Promise<string[]> {
+    return this.#mapAuth(() =>
+      this.#client.searchCode(this.#owner, this.#repo, term, limit, this.#token),
+    );
   }
 }
 

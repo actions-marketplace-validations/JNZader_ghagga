@@ -4,7 +4,7 @@
  * This is the SOLE module in apps/server that wires the concrete `client.ts`
  * forge-adapter functions into the forge-agnostic {@link GitHubClientPort}. Every
  * forge consumer (the review worker AND the webhook issue_comment handler) builds
- * its adapter through {@link makeGitHubAdapter} — so the 11 `client.ts`
+ * its adapter through {@link makeGitHubAdapter} — so the 15 `client.ts`
  * forge-adapter fns have EXACTLY ONE sanctioned consumer (this factory). That
  * single chokepoint is what makes the 1.5/1.6 lockdown trivial.
  *
@@ -24,7 +24,7 @@
  * members at call time, not at module-eval time.
  */
 
-import type { GitHubClientPort } from 'ghagga-forge';
+import type { GitHubClientPort, GitHubExplanationBinding } from 'ghagga-forge';
 import { GitHubForgeAdapter } from 'ghagga-forge';
 // Namespace import (NOT named imports): the GitHubClientPort is assembled from
 // these at runtime. A namespace import accesses members lazily at call time, so
@@ -65,6 +65,14 @@ const githubClientPort: GitHubClientPort = {
   get updateComment() {
     return githubClient.updateComment;
   },
+  get listPullReviewComments() {
+    if (!('listPullReviewComments' in githubClient)) return undefined;
+    return githubClient.listPullReviewComments;
+  },
+  get createPullReviewComment() {
+    if (!('createPullReviewComment' in githubClient)) return undefined;
+    return githubClient.createPullReviewComment;
+  },
   get addCommentReaction() {
     return githubClient.addCommentReaction;
   },
@@ -73,6 +81,39 @@ const githubClientPort: GitHubClientPort = {
   },
   get fetchGraphMetadata() {
     return githubClient.fetchGraphMetadata;
+  },
+  get fetchFileContents() {
+    return githubClient.fetchFileContents;
+  },
+  get searchCode() {
+    return githubClient.searchCode;
+  },
+  get fetchRevisionPinnedSnapshot() {
+    return githubClient.fetchRevisionPinnedSnapshot;
+  },
+  get findExplanationComment() {
+    if (!('findExplanationComment' in githubClient)) return undefined;
+    return githubClient.findExplanationComment;
+  },
+  get createExplanationComment() {
+    if (!('createExplanationComment' in githubClient)) return undefined;
+    return githubClient.createExplanationComment;
+  },
+  get updateExplanationComment() {
+    if (!('updateExplanationComment' in githubClient)) return undefined;
+    return githubClient.updateExplanationComment;
+  },
+  get createIssue() {
+    if (!('createIssue' in githubClient)) return undefined;
+    return githubClient.createIssue;
+  },
+  get updateIssue() {
+    if (!('updateIssue' in githubClient)) return undefined;
+    return githubClient.updateIssue;
+  },
+  get findOpenIssueByTitle() {
+    if (!('findOpenIssueByTitle' in githubClient)) return undefined;
+    return githubClient.findOpenIssueByTitle;
   },
 };
 
@@ -84,6 +125,8 @@ export interface MakeGitHubAdapterDeps {
   repo: string;
   /** Installation access token used for all calls on this adapter. */
   token: string;
+  /** Stable identity binding required to advertise explanation-only capabilities. */
+  explanationBinding?: GitHubExplanationBinding;
 }
 
 /**
@@ -98,8 +141,15 @@ export function makeGitHubAdapter({
   owner,
   repo,
   token,
+  explanationBinding,
 }: MakeGitHubAdapterDeps): GitHubForgeAdapter {
-  return new GitHubForgeAdapter({ client: githubClientPort, token, owner, repo });
+  return new GitHubForgeAdapter({
+    client: githubClientPort,
+    token,
+    owner,
+    repo,
+    explanationBinding,
+  });
 }
 
 /**

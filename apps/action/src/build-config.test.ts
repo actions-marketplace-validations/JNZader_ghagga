@@ -1,5 +1,5 @@
 /**
- * Build-config assertions for the Action's `ncc` bundle (design D7, task 7.3).
+ * Build-config assertions for the Action's esbuild bundle (design D7, task 7.3).
  *
  * `@xenova/transformers` is an UNDECLARED optional peer of `ghagga-core`,
  * installed by the user (`pnpm add @xenova/transformers`) only when they opt
@@ -11,10 +11,11 @@
  * runs, so at RUNTIME the import is never attempted (covered by
  * index.test.ts's "coerces embedding-provider local to none" case). This
  * file additionally asserts the BUILD-TIME contract that would otherwise
- * silently regress: the `ncc build` script must externalize/exclude the
+ * silently regress: the esbuild `build` script must externalize the
  * package so it can never end up embedded in `dist/index.js`.
  */
 
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -24,14 +25,29 @@ const corePackageJsonPath = fileURLToPath(
   new URL('../../../packages/core/package.json', import.meta.url),
 );
 
-describe('Action ncc build excludes @xenova/transformers', () => {
-  it('the "build" script passes -e @xenova/transformers to ncc', () => {
+describe('Action esbuild build excludes @xenova/transformers', () => {
+  it('the "build" script passes --external:@xenova/transformers to esbuild', () => {
     const pkg = JSON.parse(readFileSync(actionPackageJsonPath, 'utf-8')) as {
       scripts: Record<string, string>;
     };
     const buildScript = pkg.scripts.build;
-    expect(buildScript).toContain('ncc build');
-    expect(buildScript).toContain('-e @xenova/transformers');
+    expect(buildScript).toContain('esbuild ');
+    expect(buildScript).toContain('--external:@xenova/transformers');
+    // ESM bundle: CJS deps (tunnel) call require("net") at load time. Without
+    // a real require, Node throws "Dynamic require of net is not supported"
+    // before the Action starts.
+    expect(buildScript).toContain('createRequire as __ghaggaCreateRequire');
+    expect(buildScript).toContain('const require = __ghaggaCreateRequire(import.meta.url)');
+  });
+
+  it('the committed bundle loads under Node ESM (tunnel can require net)', () => {
+    const dist = fileURLToPath(new URL('../dist/index.js', import.meta.url));
+    const result = spawnSync(process.execPath, [dist], {
+      env: { ...process.env, NODE_ENV: 'test' },
+      encoding: 'utf8',
+    });
+    expect(result.stderr ?? '').not.toContain('Dynamic require');
+    expect(result.status).toBe(0);
   });
 
   it('the Action package.json does NOT declare @xenova/transformers as a direct/dev dependency', () => {

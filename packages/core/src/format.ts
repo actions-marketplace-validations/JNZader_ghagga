@@ -6,12 +6,21 @@
  */
 
 import { calculateReviewCost, formatCostFooter } from './cost-footer.js';
+import type { UntestedHunkReport } from './diff/untested-hunks.js';
+import { UNTESTED_HUNK_RENDER_CAP } from './diff/untested-hunks.js';
+import type { BlastRadiusDiagram } from './graph/schema.js';
+import { MAX_DIAGRAM_EDGES, MAX_DIAGRAM_NODES } from './graph/schema.js';
+import { fingerprintFinding } from './negative.js';
+import { findingLocationKey } from './review-comment-ux.js';
 import { isValidGithubLogin, sanitizeMarkdownText, sanitizeTableCell } from './sanitize.js';
+import type { SecurityCoverageReport } from './security/security-coverage.js';
+import { shouldRenderSecurityCoverage } from './security/security-coverage.js';
+import { getVulnerabilityTypeInfo } from './security/vulnerability-types.js';
 import type { EntityChange, EntityChangeKind, SemanticDiff } from './semantic-diff/index.js';
 import { initializeDefaultTools } from './tools/plugins/index.js';
 import { toolRegistry } from './tools/registry.js';
 import { isToolRegistryEnabled } from './tools/runner.js';
-import type { ReviewResult, ReviewStatus } from './types.js';
+import type { ReviewFinding, ReviewResult, ReviewStatus } from './types.js';
 
 // ─── File Stats Types ───────────────────────────────────────────
 
@@ -108,6 +117,7 @@ export const STATUS_EMOJI: Record<ReviewStatus, string> = {
   NEEDS_HUMAN_REVIEW: '\u26a0\ufe0f NEEDS_HUMAN_REVIEW',
   SKIPPED: '\u23ed\ufe0f SKIPPED',
   PARTIAL: '\u26a1 PARTIAL',
+  INCONCLUSIVE: '\u2753 INCONCLUSIVE',
 };
 
 export const SEVERITY_EMOJI: Record<string, string> = {
@@ -124,6 +134,31 @@ export const SEVERITY_EMOJI: Record<string, string> = {
 export const REVIEW_COMMENT_MARKER = '<!-- ghagga-review -->';
 
 const STATS_BAR_BLOCKS = 20;
+
+/**
+ * Max findings rendered in the visible table before the rest collapse into a
+ * single `<details>` block (comment-format-signal Fix 1). Whole-repo static
+ * runs can emit hundreds of rows for a one-file PR (PR #479: 286 rows,
+ * 50KB); the top slice by severity stays visible, everything else is one
+ * click away. ≤ this many findings renders EXACTLY the pre-change per-tool
+ * output (byte-identical backward compat for small reviews).
+ */
+const MAX_VISIBLE_FINDINGS = 10;
+/** Cap for findings INSIDE the collapsed details block (byte budget). */
+const MAX_DETAILS_FINDINGS = 40;
+
+/**
+ * Severity rank for the visible-table ordering: critical > high > medium >
+ * low > info — mirrors `SEVERITY_ORDER` in `tools/runner.ts` (the existing
+ * severity sort). Unknown severities rank with `info`.
+ */
+const SEVERITY_RANK: Record<string, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  info: 4,
+};
 
 /**
  * Build a visual emoji stats bar showing additions vs deletions.
@@ -170,11 +205,13 @@ export function categorizeFiles(
   }
 
   // Return in definition order, only non-empty categories
-  return FILE_CATEGORIES.filter((cat) => categorized.has(cat.key)).map((cat) => ({
-    name: cat.name,
-    emoji: cat.emoji,
-    files: categorized.get(cat.key)!,
-  }));
+  return FILE_CATEGORIES.flatMap((cat) => {
+    const files = categorized.get(cat.key);
+    if (!files) {
+      return [];
+    }
+    return [{ name: cat.name, emoji: cat.emoji, files }];
+  });
 }
 
 /**
@@ -272,8 +309,11 @@ function splitEntityKind(
  * a live mention) render. So we additionally strip every backtick. With
  * backticks gone, link/fence/markup metacharacters that survive (`[`, `]`,
  * `(`, `)`) stay inert literal text inside the code span.
+ *
+ * Exported for the digest formatter (`format-digest.ts`), which renders
+ * attacker-controlled ranked-file paths inside inline-code spans the same way.
  */
-function sanitizeInlineCodeName(name: string): string {
+export function sanitizeInlineCodeName(name: string): string {
   return sanitizeTableCell(name, 200).replace(/`/g, '');
 }
 
@@ -426,8 +466,370 @@ export function formatSemanticDiffSection(semanticDiff: SemanticDiff | undefined
     section += `\n**Imports:** ${importParts.join(' · ')}\n`;
   }
 
-  section += '</details>\n';
+  section += '</details>\n\n';
   return section;
+}
+
+// ─── Untested production hunks section ─────────────────────────
+
+/**
+ * Render production hunks that have no corresponding test changes.
+ * Returns `''` when the report is missing or empty so comments stay
+ * byte-identical to the pre-feature output.
+ *
+ * File paths come from the PR diff (attacker-controlled) and are
+ * contained in inline code after `sanitizeInlineCodeName`.
+ */
+export function formatUntestedHunksSection(report: UntestedHunkReport | undefined): string {
+  if (!report || report.hunks.length === 0) return '';
+
+  const shown = report.hunks.slice(0, UNTESTED_HUNK_RENDER_CAP);
+  const remaining = report.hunks.length - shown.length;
+  const fileCount = report.files.length;
+
+  let section = `### Untested production hunks (${report.hunks.length})\n\n`;
+  section +=
+    fileCount === 1
+      ? '1 production file changed without a corresponding test update.\n\n'
+      : `${fileCount} production files changed without corresponding test updates.\n\n`;
+
+  for (const hunk of shown) {
+    const file = sanitizeInlineCodeName(hunk.file);
+    section += `- \`${file}:${hunk.newStart}\` (+${hunk.added} / -${hunk.removed})\n`;
+  }
+  if (remaining > 0) {
+    section += `\n_+${remaining} more untested ${remaining === 1 ? 'hunk' : 'hunks'}_\n`;
+  }
+  section += '\n';
+  return section;
+}
+
+// ─── Security coverage section ─────────────────────────────────
+
+const OMIT_REASON_LABEL: Record<string, string> = {
+  budget: 'token budget',
+  config: 'configuration',
+  failed: 'lens failed',
+  disabled: 'AI review disabled',
+};
+
+/**
+ * Render the compact security-class coverage section.
+ * Returns `''` when the report is missing or not applicable so trivial
+ * reviews stay byte-identical to the pre-feature output.
+ */
+export function formatSecurityCoverageSection(report: SecurityCoverageReport | undefined): string {
+  if (!shouldRenderSecurityCoverage(report) || !report) return '';
+
+  const applicableCount = report.evaluated.length + report.omitted.length;
+  let section = `### Security coverage (${report.evaluated.length}/${applicableCount} applicable classes evaluated)\n\n`;
+
+  if (report.evaluated.length > 0) {
+    const items = report.evaluated.map((type) => {
+      const entry = report.classes.find((c) => c.type === type);
+      const via = entry?.via.length ? ` (${entry.via.join(', ')})` : '';
+      return `\`${type}\`${via}`;
+    });
+    section += `- Evaluated: ${items.join(', ')}\n`;
+  }
+
+  if (report.omitted.length > 0) {
+    const items = report.omitted.map((entry) => {
+      const reason = OMIT_REASON_LABEL[entry.reason] ?? entry.reason;
+      return `\`${entry.type}\` (${reason})`;
+    });
+    section += `- Omitted: ${items.join(', ')}\n`;
+  }
+
+  if (report.notApplicable.length > 0) {
+    const labels = report.notApplicable.map((type) => `\`${type}\``);
+    section += `- Not applicable: ${labels.join(', ')}\n`;
+  }
+
+  const evaluatedLabels = report.evaluated
+    .map((type) => getVulnerabilityTypeInfo(type).label)
+    .join(', ');
+  if (evaluatedLabels) {
+    section += `\n_${evaluatedLabels}_\n`;
+  }
+
+  section += '\n';
+  return section;
+}
+
+// ─── Blast-Radius Diagram section ──────────────────────────────
+
+/**
+ * Render the `### Blast Radius` mermaid section (blast-radius-diagram
+ * change, review-formatting R7).
+ *
+ * Data-presence gated EXACTLY like `formatSemanticDiffSection`: absent /
+ * unpopulated diagram data → `''` (zero bytes contributed — the comment
+ * stays byte-identical to pre-change output, and the gate therefore
+ * applies identically to all three consumers sharing this function:
+ * server queue, CLI, action).
+ *
+ * The section wraps `diagram.mermaid` UNMODIFIED — the comment never
+ * re-renders or re-sanitizes (single source, no drift between the
+ * persisted artifact and the posted comment; sanitization happened at
+ * build time in `graph/diagram.ts`, D1/D6).
+ *
+ * OPEN section, NO `<details>` (design D3): GitLab's mermaid renderer
+ * refuses to render diagrams inside collapsed elements on self-hosted
+ * instances (gitlab-org/gitlab#386219) — the forge adapters serve those,
+ * so a collapsed diagram would render blank there.
+ *
+ * Legend honesty (R7): every honest-status flag on the diagram meta is
+ * rendered — `stale` (7-day rule note), `exceededCap` (truncation note),
+ * and render-cap truncation: `clusterCounts` present → node truncation
+ * "+N more" (N = sum of omitted-per-cluster counts); `truncated` with NO
+ * `clusterCounts` → edge-only truncation note. Legend text is trusted
+ * literals + booleans/counts only — no file names, no untrusted strings.
+ *
+ * The flag→note decision tree and wording MIRROR
+ * `apps/dashboard/src/components/DiagramLegend.tsx` (`DiagramLegend`) —
+ * update the two together (deliberately NOT a shared module: core must
+ * not depend on the dashboard, and the dashboard renders from the same
+ * persisted DTO, not from this formatter).
+ */
+export function formatBlastRadiusSection(diagram: BlastRadiusDiagram | undefined): string {
+  if (!diagram || diagram.mermaid === '' || diagram.nodes.length === 0) return '';
+
+  const legend: string[] = [];
+  if (diagram.meta.stale) {
+    legend.push('⚠️ Dependency graph is older than 7 days — relationships may be incomplete.');
+  }
+  if (diagram.meta.exceededCap) {
+    legend.push('⚠️ Blast radius exceeded the file cap — the full diff was reviewed.');
+  }
+  const clusterCounts = diagram.meta.clusterCounts;
+  if (clusterCounts) {
+    const omitted = Object.values(clusterCounts).reduce((sum, count) => sum + count, 0);
+    if (omitted > 0) {
+      legend.push(`+${omitted} more files not shown (${MAX_DIAGRAM_NODES}-node render cap).`);
+    }
+  } else if (diagram.meta.truncated) {
+    legend.push(`Some edges not shown (${MAX_DIAGRAM_EDGES}-edge render cap).`);
+  }
+
+  let section = '### Blast Radius\n\n';
+  section += '```mermaid\n';
+  section += `${diagram.mermaid}\n`;
+  section += '```\n';
+  for (const line of legend) {
+    section += `${line}\n`;
+  }
+  section += '\n';
+  return section;
+}
+
+// ─── AI summary heading normalization (comment-format-signal Fix 3) ──
+
+/**
+ * ATX heading marker: up to 3 leading spaces (GitHub-legal indentation),
+ * 1-6 `#`, then a space or end of line (`#nospace` is not a heading).
+ */
+const ATX_HEADING_RE = /^( {0,3})(#{1,6})(?: |$)/;
+
+/** Code-fence delimiter: up to 3 leading spaces, then 3+ backticks or tildes. */
+const FENCE_DELIM_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+/**
+ * Demote every markdown heading in `text` by exactly one level
+ * (`#` → `##`, `##` → `###`, `###` → `####`), capped at `####` — headings
+ * already at `####` or deeper stay unchanged.
+ *
+ * Why (comment-format-signal Fix 3): model summaries regularly open with
+ * their own `## Review Findings`-style headings. Inside the comment those
+ * render ABOVE the bot's own `### Summary` section (h2 > h3), breaking the
+ * comment's outline (PR #479: `## Review Findings` nested inside
+ * `### Summary`). Demoting by exactly one level nests model headings
+ * deterministically under the comment's section hierarchy — pure
+ * post-processing, no prompt changes.
+ *
+ * Fence-aware: heading-like text inside ```/~~~ code fences is never
+ * demoted (it is code, not structure). An unclosed fence protects
+ * everything after it — the conservative direction (no demotion).
+ */
+export function demoteMarkdownHeadings(text: string): string {
+  if (!text) return text;
+
+  const lines = text.split('\n');
+  let fenceChar: '`' | '~' | null = null;
+
+  const demoted = lines.map((line) => {
+    const fence = FENCE_DELIM_RE.exec(line);
+
+    if (fenceChar !== null) {
+      // Inside a fence: lines stay untouched. A run of the SAME marker char
+      // (3+), with nothing but whitespace around it, closes the fence.
+      const marker = fence?.[1] ?? '';
+      if (marker.length >= 3 && marker[0] === fenceChar && line.trim() === marker) {
+        fenceChar = null;
+      }
+      return line;
+    }
+
+    if (fence) {
+      fenceChar = fence[1][0] as '`' | '~';
+      return line;
+    }
+
+    const heading = ATX_HEADING_RE.exec(line);
+    // Cap: #### and deeper stay; #/##/### gain one level.
+    if (heading && heading[2].length <= 3) {
+      return `${heading[1]}#${line.slice(heading[1].length)}`;
+    }
+    return line;
+  });
+
+  return demoted.join('\n');
+}
+
+// ─── Findings rendering (comment-format-signal Fix 1) ───────────
+
+/**
+ * Render one sanitized finding-table row (the exact per-row format the
+ * comment has always used). ALL finding fields are LLM/tool-derived (and
+ * ultimately derived from the attacker-controlled PR diff) — sanitize every
+ * cell, not just the message.
+ */
+/**
+ * Exploitability cell: the security-lens axis when the lens classified it,
+ * otherwise the existing Trivy CVE label (`exploitable`,
+ * `potentially-exploitable`, `not-exploitable`).
+ */
+function exploitabilityCell(finding: ReviewFinding): string {
+  return finding.lensExploitability ?? finding.exploitability ?? '';
+}
+
+function hasRiskAxis(findings: readonly ReviewFinding[]): boolean {
+  return findings.some(
+    (finding) =>
+      finding.reachability != null ||
+      finding.lensExploitability != null ||
+      finding.exploitability != null,
+  );
+}
+
+function axisCell(value: string | undefined): string {
+  if (!value) return '—';
+  return sanitizeTableCell(value);
+}
+
+function renderFindingRow(finding: ReviewFinding, withAxes: boolean): string {
+  const emoji = SEVERITY_EMOJI[finding.severity] ?? '';
+  const severity = sanitizeTableCell(String(finding.severity));
+  const category = sanitizeTableCell(String(finding.category));
+  const location = sanitizeTableCell(
+    finding.line ? `${finding.file}:${finding.line}` : finding.file,
+  );
+  const hash = fingerprintFinding(finding).slice(0, 12);
+  const message = `${sanitizeTableCell(finding.message)} \`id:${hash}\``;
+  const axes = withAxes
+    ? `| ${axisCell(finding.reachability)} | ${axisCell(exploitabilityCell(finding))} `
+    : '';
+  return `| ${emoji} ${severity} | ${category} ${axes}| ${location} | ${message} |\n`;
+}
+
+/**
+ * Render findings as per-tool grouped tables — the comment's original
+ * findings format (group label + count, table header, rows, blank line).
+ *
+ * Used verbatim for ≤ `MAX_VISIBLE_FINDINGS` findings (byte-identical to
+ * the pre-Fix-1 output) and for the collapsed remainder when collapsing
+ * (grouping headers stay in today's format, just inside `<details>`).
+ *
+ * `sourceLabels` values are trusted literals; unknown sources come from
+ * finding.source (LLM/tool output) and must be sanitized — the fallback
+ * does that here.
+ */
+function renderFindingGroups(
+  grouped: Map<string, ReviewFinding[]>,
+  renderOrder: string[],
+  sourceLabels: Record<string, string>,
+): string {
+  let out = '';
+  for (const src of renderOrder) {
+    const findings = grouped.get(src);
+    if (!findings || findings.length === 0) continue;
+
+    const label = sourceLabels[src] ?? sanitizeTableCell(src);
+    const withAxes = hasRiskAxis(findings);
+    out += `**${label} (${findings.length})**\n`;
+    out += withAxes
+      ? `| Severity | Category | Reachability | Exploitability | File | Message |\n|----------|----------|--------------|----------------|------|----------|\n`
+      : `| Severity | Category | File | Message |\n|----------|----------|------|----------|\n`;
+    for (const finding of findings) {
+      out += renderFindingRow(finding, withAxes);
+    }
+    out += '\n';
+  }
+  return out;
+}
+
+/**
+ * Refuted findings stay in the comment, collapsed, with the reason.
+ * Empty input renders zero bytes.
+ */
+function formatRefutedSection(findings: readonly ReviewFinding[]): string {
+  if (findings.length === 0) return '';
+  let out = `<details>\n<summary>Refuted findings (${findings.length})</summary>\n\n`;
+  out += `| Severity | File | Reason |\n`;
+  out += `|----------|------|--------|\n`;
+  for (const finding of findings) {
+    const emoji = SEVERITY_EMOJI[finding.severity] ?? '';
+    const severity = sanitizeTableCell(String(finding.severity));
+    const location = sanitizeTableCell(
+      finding.line ? `${finding.file}:${finding.line}` : finding.file,
+    );
+    const reason = sanitizeTableCell(finding.refuteReason ?? 'refuted');
+    out += `| ${emoji} ${severity} | ${location} | ${reason} |\n`;
+  }
+  out += `\n</details>\n\n`;
+  return out;
+}
+
+/**
+ * "Fixed since last review" — previous findings whose location is gone.
+ * Empty input renders zero bytes so comments without a previous review
+ * stay unchanged.
+ */
+function formatFixedSinceSection(fixed: ReviewFinding[] | undefined): string {
+  if (!fixed || fixed.length === 0) return '';
+  let out = `### Fixed since last review (${fixed.length})\n\n`;
+  out += `| Severity | File | Message |\n`;
+  out += `|----------|------|----------|\n`;
+  const seen = new Set<string>();
+  for (const finding of fixed) {
+    const key = findingLocationKey(finding);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const emoji = SEVERITY_EMOJI[finding.severity] ?? '';
+    const severity = sanitizeTableCell(String(finding.severity));
+    const location = sanitizeTableCell(
+      finding.line ? `${finding.file}:${finding.line}` : finding.file,
+    );
+    const message = sanitizeTableCell(finding.message);
+    out += `| ${emoji} ${severity} | ${location} | ${message} |\n`;
+  }
+  out += '\n';
+  return out;
+}
+
+/** Group findings by source, preserving first-seen source and finding order. */
+function groupFindingsBySource(findings: ReviewFinding[]): Map<string, ReviewFinding[]> {
+  const grouped = new Map<string, ReviewFinding[]>();
+  for (const finding of findings) {
+    const src = finding.source ?? 'ai';
+    const bucket = grouped.get(src);
+    if (bucket) {
+      bucket.push(finding);
+    } else {
+      grouped.set(src, [finding]);
+    }
+  }
+  return grouped;
 }
 
 // ─── Format Options ─────────────────────────────────────────────
@@ -442,6 +844,12 @@ export interface FormatReviewCommentOptions {
    * so GitHub sends a notification to the author when the review is posted.
    */
   prAuthor?: string;
+  /**
+   * Findings that were in the previous review and are absent now.
+   * Rendered as their own section. Omitted (and the comment stays
+   * byte-identical) when missing or empty.
+   */
+  fixedSince?: ReviewFinding[];
 }
 
 // ─── Formatting ─────────────────────────────────────────────────
@@ -486,8 +894,19 @@ export function formatReviewComment(
   comment += '\n';
 
   // Summary — raw LLM output derived from the (attacker-controlled) PR diff.
-  // Sanitized to block mention spam, hidden HTML comments, and flooding.
-  comment += `### Summary\n${sanitizeMarkdownText(result.summary, 2000)}\n\n`;
+  // Sanitized to block mention spam, hidden HTML comments, and flooding;
+  // headings demoted one level afterward so model headings nest under the
+  // comment's `### Summary` section instead of escaping it (Fix 3). A
+  // heading-free summary is byte-identical to the pre-Fix-3 output.
+  comment += `### Summary\n${demoteMarkdownHeadings(sanitizeMarkdownText(result.summary, 2000))}\n\n`;
+
+  // Blast-radius diagram (blast-radius-diagram, repositioned by
+  // comment-format-signal Fix 2): renders zero bytes when the metadata
+  // carries no diagram (counts-only or no graph) — placed immediately after
+  // the Summary, before the What-changed/Findings sections (it was buried
+  // at the end of the comment, after Files Changed). Section content is
+  // unchanged.
+  comment += formatBlastRadiusSection(result.metadata.blastRadius?.diagram);
 
   // "What changed" entity-level section (design D4) — placed between Summary
   // and Findings. Returns '' (silent degradation) when semanticDiff is absent
@@ -495,17 +914,29 @@ export function formatReviewComment(
   // the comment stays byte-identical to having no section at all.
   comment += formatSemanticDiffSection(result.semanticDiff);
 
+  // Untested production hunks — silent when the report is absent/empty
+  // so comments without production-without-test changes stay identical.
+  comment += formatUntestedHunksSection(result.untestedHunks);
+
+  // Security-class coverage — silent when no class applied and no typed
+  // security analysis ran, so trivial reviews stay identical.
+  comment += formatSecurityCoverageSection(result.securityCoverage);
+
+  // Refuted findings leave the open table and are listed, with the reason,
+  // in one collapsed block. No refuted findings → the same array, so the
+  // open table stays byte-identical.
+  const refutedFindings = result.findings.filter((finding) => finding.ledgerStatus === 'refuted');
+  const openFindings =
+    refutedFindings.length === 0
+      ? result.findings
+      : result.findings.filter((finding) => finding.ledgerStatus !== 'refuted');
+
   // Findings grouped by source
-  if (result.findings.length > 0) {
-    comment += `### Findings (${result.findings.length})\n\n`;
+  if (openFindings.length > 0) {
+    comment += `### Findings (${openFindings.length})\n\n`;
 
     // Group findings by source
-    const grouped = new Map<string, typeof result.findings>();
-    for (const finding of result.findings) {
-      const src = finding.source ?? 'ai';
-      if (!grouped.has(src)) grouped.set(src, []);
-      grouped.get(src)?.push(finding);
-    }
+    const grouped = groupFindingsBySource(openFindings);
 
     // Render order: static tools first, then AI
     // Generate SOURCE_LABELS dynamically from registry when available
@@ -537,33 +968,67 @@ export function formatReviewComment(
     }
     renderOrder.push('ai');
 
-    for (const src of renderOrder) {
-      const findings = grouped.get(src);
-      if (!findings || findings.length === 0) continue;
+    if (openFindings.length <= MAX_VISIBLE_FINDINGS) {
+      // Small reviews: EXACTLY the historical per-tool output (byte-identical
+      // backward compat — comment-format-signal Fix 1 hard rule).
+      comment += renderFindingGroups(grouped, renderOrder, SOURCE_LABELS);
+    } else {
+      // Fix 1: top slice by severity stays visible (merged across tools, with
+      // a Source column since the per-tool headers no longer sit next to
+      // every row); ALL remaining findings collapse into ONE details block,
+      // still grouped per tool in today's format.
+      const ranked = [...openFindings].sort(
+        (a, b) => (SEVERITY_RANK[a.severity] ?? 4) - (SEVERITY_RANK[b.severity] ?? 4),
+      );
+      const visible = ranked.slice(0, MAX_VISIBLE_FINDINGS);
+      const rest = ranked.slice(MAX_VISIBLE_FINDINGS);
 
-      // Registry labels are trusted literals; unknown sources come from
-      // finding.source (LLM/tool output) and must be sanitized.
-      const label = SOURCE_LABELS[src] ?? sanitizeTableCell(src);
-      comment += `**${label} (${findings.length})**\n`;
-      comment += `| Severity | Category | File | Message |\n`;
-      comment += `|----------|----------|------|----------|\n`;
-
-      for (const finding of findings) {
+      const withAxes = hasRiskAxis(visible);
+      comment += `**\ud83c\udfaf Top ${visible.length} findings (by severity)**\n`;
+      comment += withAxes
+        ? `| Severity | Source | Category | Reachability | Exploitability | File | Message |\n|----------|--------|----------|--------------|----------------|------|----------|\n`
+        : `| Severity | Source | Category | File | Message |\n|----------|--------|----------|------|----------|\n`;
+      for (const finding of visible) {
         const emoji = SEVERITY_EMOJI[finding.severity] ?? '';
-        // ALL finding fields are LLM/tool-derived (and ultimately derived
-        // from the attacker-controlled PR diff) — sanitize every cell, not
-        // just the message.
         const severity = sanitizeTableCell(String(finding.severity));
+        // Same trusted-literal-or-sanitized label as the group headers.
+        const src = finding.source ?? 'ai';
+        const sourceLabel = SOURCE_LABELS[src] ?? sanitizeTableCell(src);
         const category = sanitizeTableCell(String(finding.category));
         const location = sanitizeTableCell(
           finding.line ? `${finding.file}:${finding.line}` : finding.file,
         );
         const message = sanitizeTableCell(finding.message);
-        comment += `| ${emoji} ${severity} | ${category} | ${location} | ${message} |\n`;
+        const axes = withAxes
+          ? `| ${axisCell(finding.reachability)} | ${axisCell(exploitabilityCell(finding))} `
+          : '';
+        comment += `| ${emoji} ${severity} | ${sourceLabel} | ${category} ${axes}| ${location} | ${message} |\n`;
       }
       comment += '\n';
+
+      comment += `<details>\n`;
+      // CAP the details block too: the whole comment must stay far from
+      // GitHub's 65,536-char limit — collapsing alone hides bytes visually
+      // but the body still carries them. 40 more inside, the remainder
+      // counted but suppressed.
+      const detailsFindings = rest.slice(0, MAX_DETAILS_FINDINGS);
+      const suppressed = rest.length - detailsFindings.length;
+      const detailsLabel =
+        suppressed > 0
+          ? `\ud83d\udcca +${rest.length} more findings (all severities; ${suppressed} lowest-severity suppressed for comment size)`
+          : `\ud83d\udcca +${rest.length} more findings (all severities)`;
+      comment += `<summary>${detailsLabel}</summary>\n\n`;
+      comment += renderFindingGroups(
+        groupFindingsBySource(detailsFindings),
+        renderOrder,
+        SOURCE_LABELS,
+      );
+      comment += `</details>\n\n`;
     }
   }
+
+  comment += formatFixedSinceSection(options?.fixedSince);
+  comment += formatRefutedSection(refutedFindings);
 
   // Static analysis summary.
   // toolsRun / toolsSkipped originate from the runner-callback payload
@@ -591,8 +1056,13 @@ export function formatReviewComment(
     comment += formatFileCategorySummary(options.fileList);
   }
 
-  // Cost footer
-  const cost = calculateReviewCost(result.metadata.tokensUsed, result.metadata.model);
+  // Cost footer — pass the measured input/output split when the review
+  // metadata carries one (graph-context-retrieval T5.5); otherwise the
+  // 70/30 heuristic remains the unmeasured fallback.
+  const cost = calculateReviewCost(result.metadata.tokensUsed, result.metadata.model, {
+    inputTokens: result.metadata.inputTokensUsed,
+    outputTokens: result.metadata.outputTokensUsed,
+  });
   comment += formatCostFooter(cost);
 
   comment += `---\n*Powered by [GHAGGA](https://github.com/JNZader/ghagga) \u2014 AI Code Review*`;

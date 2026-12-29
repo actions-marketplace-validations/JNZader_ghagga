@@ -112,6 +112,7 @@ const mockGetEffectiveRepoSettings = vi.fn();
 vi.mock('ghagga-db', () => ({
   decrypt: (v: string) => mockDecrypt(v),
   saveReview: (...args: unknown[]) => mockSaveReview(...args),
+  getLatestReviewFindings: vi.fn().mockResolvedValue(null),
   createDatabaseFromEnv: () => mockCreateDatabaseFromEnv(),
   getRepositoryById: (...args: unknown[]) => mockGetRepositoryById(...args),
   getEffectiveRepoSettings: (...args: unknown[]) => mockGetEffectiveRepoSettings(...args),
@@ -389,7 +390,8 @@ describe('BASELINE: GitHub PR-review observable behavior (forge-rewire regressio
     const post = callLog.find((c) => c.fn === 'updateComment');
     expect(post).toBeDefined();
     expect(callLog.some((c) => c.fn === 'postComment')).toBe(false);
-    const body = (post?.body as { body: string }).body;
+    const postBody = post?.body as { body: string };
+    const body = postBody.body;
 
     // Inline snapshot = committed golden. If the rewire changes a single byte
     // of the posted body, this fails. The trailing reviewId marker uses the
@@ -410,13 +412,13 @@ describe('BASELINE: GitHub PR-review observable behavior (forge-rewire regressio
       **🤖 AI Review (1)**
       | Severity | Category | File | Message |
       |----------|----------|------|----------|
-      | 🟡 medium | best-practice | src/app.ts:1 | Avoid console.log in production code. |
+      | 🟡 medium | best-practice | src/app.ts:1 | Avoid console.log in production code. \`id:a55844ef6bd3\` |
 
       ### Files Changed (1)
       🔧 **Core**: \`app.ts\`
 
 
-      <sub>📊 13K tokens · $0.0825 · \`claude-sonnet-4\`</sub>
+      <sub>📊 13K tokens (in 9K / out 4K, estimated 70/30) · $0.0825 · \`claude-sonnet-4\`</sub>
       ---
       *Powered by [GHAGGA](https://github.com/JNZader/ghagga) — AI Code Review* — @octocat
       <!-- reviewId: baseline-rev-0001 -->"
@@ -456,9 +458,8 @@ describe('BASELINE: GitHub PR-review observable behavior (forge-rewire regressio
 
     const update = callLog.find((c) => c.fn === 'updateComment');
     const reaction = callLog.find((c) => c.fn === 'addCommentReaction');
-    expect(
-      (update?.body as { body: string }).body.endsWith(`<!-- reviewId: ${BASELINE_REVIEW_ID} -->`),
-    ).toBe(true);
+    const updateBody = update?.body as { body: string };
+    expect(updateBody.body.endsWith(`<!-- reviewId: ${BASELINE_REVIEW_ID} -->`)).toBe(true);
     expect(reaction?.body).toEqual({ content: 'rocket' });
   });
 

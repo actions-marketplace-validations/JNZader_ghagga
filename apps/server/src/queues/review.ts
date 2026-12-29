@@ -18,14 +18,17 @@ import type {
   StaticAnalysisResult,
 } from 'ghagga-core';
 import {
+  buildInlineCommentBody,
   createEmbeddingProvider,
   fetchGatewayModels,
   fetchGatewayProviders,
+  findingsFixedSince,
   formatReviewComment,
   PreloadedGraphLoader,
   REVIEW_COMMENT_MARKER,
   resolveEmbeddingConfig,
   reviewPipeline,
+  selectInlineFindings,
   validateProviderChain,
 } from 'ghagga-core';
 import type { Database, DbProviderChainEntry } from 'ghagga-db';
@@ -34,6 +37,7 @@ import {
   decrypt,
   eq,
   getEffectiveRepoSettings,
+  getLatestReviewFindings,
   getRepositoryById,
   repositories,
   saveReview,
@@ -55,6 +59,7 @@ import {
 import * as githubClient from '../github/client.js';
 import { makeGitHubAdapter } from '../github/forge-adapter-factory.js';
 import { deriveCallbackSecret, dispatchWorkflow, injectWorkflow } from '../github/runner.js';
+import { publishSecuritySignal } from '../github/security-signal.js';
 import { logger as rootLogger } from '../lib/logger.js';
 import { callbackResultKey, createRedisClient, redis } from '../lib/redis.js';
 import { validateOutboundUrl } from '../lib/safe-url.js';
@@ -100,12 +105,24 @@ const REVIEW_MARKER = { html: REVIEW_COMMENT_MARKER } as const;
 // echoing the URL). The policy lives in the server worker — the right trust
 // boundary — because packages/core (gateway.ts) cannot import the server's
 // safe-url module.
-export async function revalidateGatewayChain<T extends { provider: string; gatewayUrl?: string }>(
-  chain: T[],
-  log: { warn: (obj: object, msg: string) => void } = logger,
-): Promise<T[]> {
+export async function revalidateGatewayChain<
+  T extends { provider: string; gatewayUrl?: string; baseUrl?: string },
+>(chain: T[], log: { warn: (obj: object, msg: string) => void } = logger): Promise<T[]> {
   const out: T[] = [];
   for (const entry of chain) {
+    // Same policy for an OpenAI-compatible base URL: the worker fetches it
+    // server-side, so a private/loopback/metadata target is dropped. The
+    // warning never includes the URL or any credential.
+    if (entry.baseUrl) {
+      const baseCheck = await validateOutboundUrl(entry.baseUrl);
+      if (!baseCheck.ok) {
+        log.warn(
+          { reason: baseCheck.reason },
+          'Dropping provider chain entry with invalid baseUrl: failed SSRF re-validation at execution time',
+        );
+        continue;
+      }
+    }
     // Validate ANY entry that carries a gatewayUrl, regardless of provider.
     // gatewayUrl is "only meaningful when provider === 'gateway'" (see
     // DbProviderChainEntry), but the field is set per-entry and later re-assigned
@@ -277,6 +294,8 @@ export interface ReviewJobData {
     enabledTools?: string[];
     disabledTools?: string[];
     enableBlastRadius?: boolean;
+    /** Absent means critical. */
+    securityCheckThreshold?: 'critical' | 'high' | 'medium' | 'low';
   };
 }
 
@@ -327,8 +346,8 @@ export async function waitForCallbackResult(
 
 // ─── Queue Configuration ───────────────────────────────────────
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const reviewQueue = new Queue<ReviewJobData, unknown, string>('review', {
+  // biome-ignore lint/suspicious/noExplicitAny: bullmq ConnectionOptions vs our Redis connection shim — accepted cast
   connection: redisConnection as any,
   defaultJobOptions: {
     attempts: 3,
@@ -361,23 +380,24 @@ const LEGACY_PROVIDER_TO_GATEWAY = new Set([
   'cerebras',
 ]);
 
-const VALID_PROVIDERS = new Set(['gateway', 'cli-bridge', 'ollama']);
+const VALID_PROVIDERS = new Set(['gateway', 'cli-bridge', 'ollama', 'openai-compatible']);
 
 /**
- * Normalise a provider string read from the DB (or any untrusted source) to
- * the 3-variant LLMProvider type used in the v3 pipeline.
+ * Normalise a provider string read from the DB (or any untrusted source).
  *
- * - Legacy providers ('anthropic', 'openai', etc.) → 'gateway' + console.warn
- * - 'cli-bridge' | 'ollama' | 'gateway' → pass through unchanged
+ * - Legacy providers ('anthropic', 'openai', 'groq', etc.) → 'gateway' + console.warn
+ *   A stored `groq` row is historical (pre-v3 direct SDK). The CLI and Action
+ *   `groq` alias never goes through this function.
+ * - 'cli-bridge' | 'ollama' | 'gateway' | 'openai-compatible' → pass through
  * - Unknown/empty → 'gateway' (safe fallback, never crashes)
  */
 export function normalizeLegacyProvider(
   raw: string | undefined | null,
-): 'gateway' | 'cli-bridge' | 'ollama' {
+): 'gateway' | 'cli-bridge' | 'ollama' | 'openai-compatible' {
   if (!raw) return 'gateway';
 
   if (VALID_PROVIDERS.has(raw)) {
-    return raw as 'gateway' | 'cli-bridge' | 'ollama';
+    return raw as 'gateway' | 'cli-bridge' | 'ollama' | 'openai-compatible';
   }
 
   if (LEGACY_PROVIDER_TO_GATEWAY.has(raw)) {
@@ -800,6 +820,11 @@ async function processReview(
         // whose URL resolves to a private/loopback/metadata address was already
         // dropped, so no unvalidated URL can reach the runtime provider chain here.
         if (entry.gatewayUrl) mapped.gatewayUrl = entry.gatewayUrl;
+        // baseUrl was re-validated above (any entry that carries one). Copy it
+        // only for the provider that reads it. Never log the value or the key.
+        if (normalizedProvider === 'openai-compatible' && entry.baseUrl) {
+          mapped.baseUrl = entry.baseUrl;
+        }
         mappedChain.push(mapped);
       }
 
@@ -950,6 +975,17 @@ async function processReview(
   // fall back to minting one (preserving the original throw-on-missing-DB
   // behavior) only if the top-of-job creation degraded to undefined.
   const persistDb = db ?? createDatabaseFromEnv();
+  // Compare against the previous saved review BEFORE inserting this one,
+  // so a finding that disappeared can be called out in the summary.
+  // A lookup failure must not block the review — the summary still posts.
+  let fixedSince: ReturnType<typeof findingsFixedSince> = [];
+  try {
+    const previousFindings = await getLatestReviewFindings(persistDb, repositoryId, prNumber);
+    fixedSince = findingsFixedSince(previousFindings, reviewResult.findings ?? []);
+  } catch (error) {
+    log.warn({ error: String(error) }, 'Could not compare findings with the previous review');
+  }
+
   await saveReview(persistDb, {
     repositoryId,
     prNumber,
@@ -958,6 +994,15 @@ async function processReview(
     summary: reviewResult.summary,
     findings: reviewResult.findings,
     tokensUsed: reviewResult.metadata.tokensUsed,
+    // graph-context-retrieval T5.4: measured input/output split into the new
+    // nullable columns. Absent (older core / unmeasured provider) → keys
+    // omitted → NULL columns; tokens_used stays authoritative either way.
+    ...(reviewResult.metadata.inputTokensUsed !== undefined
+      ? { inputTokens: reviewResult.metadata.inputTokensUsed }
+      : {}),
+    ...(reviewResult.metadata.outputTokensUsed !== undefined
+      ? { outputTokens: reviewResult.metadata.outputTokensUsed }
+      : {}),
     executionTimeMs: reviewResult.metadata.executionTimeMs,
     // The reviews table persists discrete columns + this jsonb blob — NOT the
     // full ReviewResult. `coverageComplete` is top-level on ReviewResult, so
@@ -981,7 +1026,8 @@ async function processReview(
   // guarantees this token outlives the postback (BUDGET_SECONDS), or re-mints
   // PROACTIVELY if the cache has aged out during a long poll loop.
   const freshToken = await tokenSource.getToken();
-  let adapter2 = makeGitHubAdapter({ owner, repo, token: freshToken });
+  let postbackToken = freshToken;
+  let adapter2 = makeGitHubAdapter({ owner, repo, token: postbackToken });
   let commentBody = formatReviewComment(reviewResult, {
     fileStats:
       reviewResult.metadata.totalAdditions !== undefined
@@ -994,16 +1040,17 @@ async function processReview(
     // Prefer the human who triggered the review over the PR author.
     // This matters for bot-opened PRs (e.g., Dependabot) where prAuthor is a bot.
     prAuthor: job.data.reviewTriggeredBy ?? job.data.prAuthor,
+    ...(fixedSince.length > 0 ? { fixedSince } : {}),
   });
   commentBody += `\n<!-- reviewId: ${reviewId} -->`;
 
-  // Strategy: delete all existing GHAGGA review comments, then post a fresh one at the bottom.
-  // This ensures the review always appears at the most recent position in the PR thread,
-  // which is better UX than editing in place (GitHub keeps edited comments at their original position).
+  // The summary comment is edited in place (FORGE-UPSERT-005): the latest
+  // GHAGGA comment is PATCHed, and only stale duplicates are deleted after
+  // that update succeeds. Findings that disappeared since the previous
+  // review are listed in the body (`fixedSince`) rather than by reposting.
   //
-  // upsertSummaryComment folds find → delete-ALL([latestId, ...staleIds]) → post
-  // into one adapter call, preserving the EXACT baseline ordering + best-effort
-  // delete semantics. The marker passed MUST equal REVIEW_COMMENT_MARKER (the
+  // upsertSummaryComment folds find → update-latest → delete-stale into one
+  // adapter call. The marker passed MUST equal REVIEW_COMMENT_MARKER (the
   // GitHub adapter matches that fixed marker inside client.findExistingComment).
   //
   // P2 401-RECOVERY (in-job, bounded to exactly ONE retry): with P2 caching the
@@ -1028,7 +1075,8 @@ async function processReview(
     );
     tokenSource.invalidate();
     const retryToken = await tokenSource.getToken();
-    adapter2 = makeGitHubAdapter({ owner, repo, token: retryToken });
+    postbackToken = retryToken;
+    adapter2 = makeGitHubAdapter({ owner, repo, token: postbackToken });
     // The retry is UNGUARDED: if it ALSO throws (auth or otherwise) it propagates
     // and fails the job. This is the bound — exactly one retry, never a loop.
     upsertResult = await adapter2.upsertSummaryComment(changeRef, commentBody, REVIEW_MARKER);
@@ -1036,6 +1084,77 @@ async function processReview(
   // BOX the GitHub-native numeric id review.ts-LOCAL (R-COMMENTID).
   const postedCommentId = githubCommentId(upsertResult.created);
   log.info({ commentId: postedCommentId.raw }, 'Review comment posted');
+
+  // ghagga/security check run + code-scanning SARIF. Optional on the client
+  // so a test double that does not implement the checks API is unchanged.
+  // A failure here does not fail the review or remove the summary comment.
+  if (
+    'listCheckRunsByName' in githubClient &&
+    'createCheckRun' in githubClient &&
+    'updateCheckRun' in githubClient &&
+    typeof githubClient.listCheckRunsByName === 'function' &&
+    typeof githubClient.createCheckRun === 'function' &&
+    typeof githubClient.updateCheckRun === 'function'
+  ) {
+    try {
+      await publishSecuritySignal({
+        client: {
+          listCheckRunsByName: githubClient.listCheckRunsByName,
+          createCheckRun: githubClient.createCheckRun,
+          updateCheckRun: githubClient.updateCheckRun,
+          ...('uploadSarif' in githubClient && typeof githubClient.uploadSarif === 'function'
+            ? { uploadSarif: githubClient.uploadSarif }
+            : {}),
+        },
+        owner,
+        repo,
+        token: postbackToken,
+        headSha: job.data.headSha,
+        prNumber,
+        status: reviewResult.status,
+        findings: reviewResult.findings ?? [],
+        threshold: job.data.settings.securityCheckThreshold,
+        onSarifError: (error) => {
+          log.warn({ error: String(error) }, 'SARIF upload to code scanning failed');
+        },
+      });
+    } catch (error) {
+      log.warn({ error: String(error) }, 'ghagga/security check run was not published');
+    }
+  }
+
+  // Inline comments for critical and high findings only. The summary above
+  // still carries every finding. A missing head SHA, a client without the
+  // inline methods, or a per-comment 422 must not fail the review.
+  const headSha = job.data.headSha;
+  if (
+    headSha &&
+    /^[0-9a-f]{7,40}$/i.test(headSha) &&
+    typeof adapter2.publishInline === 'function'
+  ) {
+    const inlineFindings = selectInlineFindings(reviewResult.findings ?? []);
+    if (inlineFindings.length > 0) {
+      try {
+        const report = await adapter2.publishInline(
+          changeRef,
+          inlineFindings.map((finding) => ({
+            path: finding.file,
+            line: finding.line ?? 0,
+            side: 'new' as const,
+            commitSha: headSha,
+            body: buildInlineCommentBody(finding),
+          })),
+        );
+        log.info(
+          { posted: report.posted.length, failed: report.failed.length },
+          'Inline review comments published',
+        );
+      } catch (error) {
+        log.warn({ error: String(error) }, 'Inline review comments skipped');
+      }
+    }
+  }
+
   await job.updateProgress(90);
 
   // Step 7: React with rocket to the trigger comment
@@ -1092,7 +1211,7 @@ export async function enqueueReview(
  */
 export function createReviewWorker(concurrency = 3): Worker<ReviewJobData, unknown, string> {
   return new Worker<ReviewJobData, unknown, string>('review', processReview, {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    // biome-ignore lint/suspicious/noExplicitAny: bullmq ConnectionOptions vs our Redis connection shim — accepted cast
     connection: redisConnection as any,
     concurrency,
     lockDuration: 300_000, // 5 minutes — CLI bridge reviews can take 100-110s
@@ -1105,6 +1224,11 @@ export function createReviewWorker(concurrency = 3): Worker<ReviewJobData, unkno
 export function setupQueueEvents(): void {
   // Use the worker events instead of queue events for monitoring
   logger.info('Queue events setup complete');
+}
+
+/** Close the API-owned review queue before its Redis clients are closed. */
+export async function closeReviewQueue(): Promise<void> {
+  await reviewQueue.close();
 }
 
 export default reviewQueue;

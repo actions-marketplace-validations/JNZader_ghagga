@@ -27,6 +27,7 @@ describe('AISVS_CHECKS', () => {
 
 describe('scanContentForAISVS', () => {
   it('detects user input in system prompt', () => {
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: fixture — the code under test deliberately embeds ${...} in a plain string
     const code = 'const systemPrompt = `You are helpful. User said: ${req.body.message}`';
     const findings = scanContentForAISVS(code, 'api.ts');
     expect(findings.some((f) => f.category === 'prompt-injection')).toBe(true);
@@ -62,9 +63,29 @@ describe('scanContentForAISVS', () => {
   });
 
   it('detects API key in prompt context', () => {
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: fixture — the code under test deliberately embeds ${...} in a plain string
     const code = 'const prompt = `System context: api_key = ${process.env.KEY}`';
     const findings = scanContentForAISVS(code, 'llm.ts');
     expect(findings.some((f) => f.category === 'credential-handling')).toBe(true);
+  });
+
+  it('does not flag ordinary non-LLM message/token/fetch/handler code', () => {
+    const samples = [
+      "const message = 'hello'; const token = getToken();",
+      'fetch(url, { action });',
+      'handler(args) { return args.input; }',
+    ];
+    for (const code of samples) {
+      const findings = scanContentForAISVS(code, 'normal.ts');
+      expect(
+        findings.filter((f) => ['AISVS-C.1', 'AISVS-9.2', 'AISVS-10.2'].includes(f.checkId)),
+      ).toEqual([]);
+    }
+  });
+
+  it('skips extremely long lines instead of scanning them', () => {
+    const longLine = `eval(result.text)${'x'.repeat(3000)}`;
+    expect(scanContentForAISVS(longLine, 'long.ts')).toEqual([]);
   });
 
   it('returns empty for clean code', () => {
@@ -119,6 +140,7 @@ describe('formatAISVSReport', () => {
   it('groups findings by category', () => {
     const findings = [
       ...scanContentForAISVS('eval(result.text)', 'a.ts'),
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: fixture — the code under test deliberately embeds ${...} in a plain string
       ...scanContentForAISVS('const systemPrompt = `User: ${req.body.message}`', 'b.ts'),
     ];
     const report = buildAISVSReport(findings, 2);

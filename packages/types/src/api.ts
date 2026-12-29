@@ -11,23 +11,25 @@
 // enums. Adding a new status/mode to core is automatically reflected in
 // @ghagga/types — no manual sync needed. (ReviewMode previously drifted:
 // core persisted 'diagnostic' reviews while this union lacked it.)
-import type { ReviewFinding, ReviewMode, ReviewStatus } from 'ghagga-core';
+import type { BlastRadiusDiagram, ReviewFinding, ReviewMode, ReviewStatus } from 'ghagga-core';
 
-export type { ReviewFinding, ReviewMode, ReviewStatus };
+export type { BlastRadiusDiagram, ReviewFinding, ReviewMode, ReviewStatus };
 
 /**
  * Supported LLM provider modes.
  * - gateway: delegates to mcp-llm-bridge (recommended for server/action)
  * - cli-bridge: calls local CLIs directly (Claude, OpenCode, Gemini, Copilot) — CLI only
  * - ollama: calls local Ollama instance directly (no subprocess, OpenAI-compatible)
+ * - openai-compatible: any OpenAI-compatible chat API (base URL + API key + model)
  *
  * Migration: 'anthropic', 'openai', 'google', etc. → set provider: 'gateway' and
- * configure credentials in mcp-llm-bridge vault.
+ * configure credentials in mcp-llm-bridge vault. `groq` remains a deprecated
+ * CLI/Action alias of `openai-compatible` and is not a SaaS chain id.
  */
-export type LLMProvider = 'gateway' | 'cli-bridge' | 'ollama';
+export type LLMProvider = 'gateway' | 'cli-bridge' | 'ollama' | 'openai-compatible';
 
 /** Providers available in the SaaS dashboard */
-export type SaaSProvider = 'gateway' | 'cli-bridge' | 'ollama';
+export type SaaSProvider = 'gateway' | 'cli-bridge' | 'ollama' | 'openai-compatible';
 
 // ─── User ───────────────────────────────────────────────────────
 
@@ -64,6 +66,19 @@ export interface Review {
    * carry no value — the server omits the key entirely for those rows.
    */
   coverageComplete?: boolean;
+  /**
+   * Blast-radius diagram data (capped node/edge lists + legend flags +
+   * the pre-rendered mermaid source), projected from the persisted
+   * `metadata.blastRadius.diagram` jsonb (canonical shape:
+   * `BlastRadiusDiagram` in ghagga-core). Optional with absent-key
+   * semantics — present only when the stored metadata carries diagram
+   * lists; NEVER `null` or `{}` (rows without diagram data, including
+   * every pre-change row, simply omit the key, exactly like
+   * `coverageComplete`). `meta.truncated` covers BOTH node-cap and
+   * edge-cap truncation; `meta.clusterCounts` (omitted-per-cluster node
+   * counts) is present only when nodes were truncated.
+   */
+  blastRadiusDiagram?: BlastRadiusDiagram;
 }
 
 /**
@@ -127,6 +142,8 @@ export interface ProviderChainView {
   cliModel?: string;
   /** Gateway base URL. Only present for gateway entries. */
   gatewayUrl?: string;
+  /** OpenAI-compatible API root. Only present for openai-compatible entries. */
+  baseUrl?: string;
 }
 
 /** Chain entry for updates (sent to PUT /api/settings) */
@@ -138,6 +155,8 @@ export interface ProviderChainUpdate {
   cliModel?: string;
   /** Gateway base URL. Only meaningful when provider === 'gateway'. */
   gatewayUrl?: string;
+  /** OpenAI-compatible API root. Only meaningful when provider === 'openai-compatible'. */
+  baseUrl?: string;
 }
 
 /** Provider validation response from POST /api/providers/validate */
@@ -168,6 +187,8 @@ export interface InstallationSettings {
   enableCpd: boolean;
   enableMemory: boolean;
   enableBlastRadius?: boolean;
+  /** Opt-in for `/ghagga explain` on pull-request comments. Omitted means disabled. */
+  explanationsEnabled?: boolean;
   customRules: string;
   ignorePatterns: string[];
   enabledTools?: string[];
@@ -197,6 +218,8 @@ export interface RepositorySettings {
   enableCpd: boolean;
   enableMemory: boolean;
   enableBlastRadius?: boolean;
+  /** Opt-in for `/ghagga explain` on pull-request comments. Omitted means disabled. */
+  explanationsEnabled?: boolean;
   customRules: string;
   ignorePatterns: string[];
   enabledTools: string[];

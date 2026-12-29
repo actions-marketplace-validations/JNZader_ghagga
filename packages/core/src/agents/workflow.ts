@@ -28,9 +28,11 @@ import type {
 import { runWithConcurrency } from '../utils/concurrency.js';
 import { calculateRateSchedule } from '../utils/token-budget.js';
 import {
+  buildGraphNeighborhoodSection,
   buildMemoryContext,
   buildReviewLevelInstruction,
   COMPACT_CALIBRATION,
+  OUTPUT_STYLE_CALIBRATION,
   REVIEW_CALIBRATION,
   SPECIALIST_OUTPUT_UNTRUSTED_LABEL,
   STATIC_ANALYSIS_UNTRUSTED_LABEL,
@@ -92,6 +94,22 @@ export interface WorkflowReviewInput {
 
   /** Optional SOLID/boundary checklist context for structured review. */
   checklistContext?: string;
+
+  /**
+   * Formatted (unfenced) graph-neighborhood text (graph-context-retrieval).
+   * ONE shared capped string — distributed per SPECIALIST_CONTEXT_MAP
+   * (scope/performance/standards receive it; security keeps static-only,
+   * errors stays minimal). ''/absent → no specialist sees a section and
+   * all prompts stay byte-identical to baseline.
+   */
+  graphNeighborhoodContext?: string;
+
+  /**
+   * Append the OUTPUT_STYLE_CALIBRATION appendix (review-output-compression)
+   * to every specialist and the synthesis call. Default undefined/true = ON;
+   * explicit false = prompts byte-identical to the pre-change baseline.
+   */
+  compressOutput?: boolean;
 }
 
 interface SpecialistConfig {
@@ -110,14 +128,20 @@ interface SpecialistConfig {
  * - Scope:      memoryContext (past observations help understand scope)
  * - Standards:  stackHints   (tech-specific naming/formatting conventions)
  * - Errors:     minimal      (focuses purely on the diff)
+ *
+ * graphNeighborhoodContext (graph-context-retrieval): scope/performance/
+ * standards additionally receive the (fenced) neighborhood — their lenses
+ * benefit from cross-file structure. Security keeps its static-only diet
+ * and error-handling stays minimal, per design decision 3.
  */
-type SpecialistContextKey = 'staticContext' | 'memoryContext' | 'stackHints';
+type SpecialistContextKey =
+  'staticContext' | 'memoryContext' | 'stackHints' | 'graphNeighborhoodContext';
 
 const SPECIALIST_CONTEXT_MAP: Record<WorkflowSpecialist, SpecialistContextKey[]> = {
   'security-audit': ['staticContext'],
-  'performance-review': ['stackHints'],
-  'scope-analysis': ['memoryContext'],
-  'coding-standards': ['stackHints'],
+  'performance-review': ['stackHints', 'graphNeighborhoodContext'],
+  'scope-analysis': ['memoryContext', 'graphNeighborhoodContext'],
+  'coding-standards': ['stackHints', 'graphNeighborhoodContext'],
   'error-handling': [],
 };
 
@@ -187,12 +211,14 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
   // Context sources keyed for lookup by the specialist context map.
   // staticContext is attacker-influenceable tool/data → fence as untrusted.
   // memoryContext is fenced inside buildMemoryContext(). stackHints is trusted (static).
+  // graphNeighborhoodContext is fenced inside buildGraphNeighborhoodSection().
   const contextSources: Record<SpecialistContextKey, string> = {
     staticContext: staticContext
       ? wrapUntrusted(STATIC_ANALYSIS_UNTRUSTED_LABEL, staticContext)
       : '',
     memoryContext: buildMemoryContext(memoryContext),
     stackHints,
+    graphNeighborhoodContext: buildGraphNeighborhoodSection(input.graphNeighborhoodContext ?? ''),
   };
 
   // ── Step 1: Run specialists with bounded concurrency ───────
@@ -223,6 +249,9 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
         input.checklistContext ?? '',
         buildReviewLevelInstruction(reviewLevel),
         hasContext ? REVIEW_CALIBRATION : COMPACT_CALIBRATION,
+        // review-output-compression: default ON; explicit false appends ''
+        // which `.filter(Boolean)` drops — prompts stay byte-identical.
+        input.compressOutput !== false ? OUTPUT_STYLE_CALIBRATION : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -242,6 +271,8 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
         label: specialist.label,
         text: result.text,
         tokensUsed: result.tokensUsed,
+        inputTokens: result.inputTokens,
+        outputTokens: result.outputTokens,
         providerUsed: result.provider,
         modelUsed: result.model,
       };
@@ -252,6 +283,16 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
 
   // ── Step 2: Collect results ────────────────────────────────
   let totalTokens = 0;
+  // graph-context-retrieval T5.2: measured split aggregated alongside
+  // tokensUsed; set on metadata only when a voice actually reported it.
+  // review-output-compression per-side guard: `?? 0` on a one-sided split
+  // wrote a MEASURED ZERO for the missing side — each side is tracked and
+  // summed only when some voice actually reported that side.
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let inputReported = false;
+  let outputReported = false;
+  let splitReported = false;
   const specialistOutputs: string[] = [];
   const modelsUsed: string[] = [];
 
@@ -262,6 +303,16 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
 
     if (result.status === 'fulfilled') {
       totalTokens += result.value.tokensUsed;
+      if (result.value.inputTokens !== undefined) {
+        inputReported = true;
+        splitReported = true;
+        totalInputTokens += result.value.inputTokens;
+      }
+      if (result.value.outputTokens !== undefined) {
+        outputReported = true;
+        splitReported = true;
+        totalOutputTokens += result.value.outputTokens;
+      }
       specialistOutputs.push(`### ${result.value.label}\n\n${result.value.text}`);
       modelsUsed.push(
         `${result.value.name}:${result.value.providerUsed}/${result.value.modelUsed}`,
@@ -326,6 +377,8 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
     UNTRUSTED_CONTENT_POLICY,
     buildReviewLevelInstruction(reviewLevel),
     REVIEW_CALIBRATION,
+    // review-output-compression: synthesis is a prose voice too.
+    input.compressOutput !== false ? OUTPUT_STYLE_CALIBRATION : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -335,6 +388,16 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
 
     const executionTimeMs = Date.now() - startTime;
     totalTokens += synthesisResult.tokensUsed;
+    if (synthesisResult.inputTokens !== undefined) {
+      inputReported = true;
+      splitReported = true;
+      totalInputTokens += synthesisResult.inputTokens;
+    }
+    if (synthesisResult.outputTokens !== undefined) {
+      outputReported = true;
+      splitReported = true;
+      totalOutputTokens += synthesisResult.outputTokens;
+    }
 
     // Parse the synthesis output using the same parser as simple mode
     const reviewResult = parseReviewResponse(
@@ -349,6 +412,12 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
     // Override mode in metadata
     reviewResult.metadata.mode = 'workflow';
     reviewResult.metadata.modelsUsed = modelsUsed;
+    // Mirror of simple.ts per-side write: a side is exposed as measured only
+    // when at least one voice reported it — never a `?? 0` measured zero.
+    if (splitReported) {
+      if (inputReported) reviewResult.metadata.inputTokensUsed = totalInputTokens;
+      if (outputReported) reviewResult.metadata.outputTokensUsed = totalOutputTokens;
+    }
 
     return reviewResult;
   } catch (error) {
@@ -370,6 +439,12 @@ export async function runWorkflowReview(input: WorkflowReviewInput): Promise<Rev
     );
     reviewResult.metadata.mode = 'workflow';
     reviewResult.metadata.modelsUsed = modelsUsed;
+    // Mirror of simple.ts per-side write: a side is exposed as measured only
+    // when at least one voice reported it — never a `?? 0` measured zero.
+    if (splitReported) {
+      if (inputReported) reviewResult.metadata.inputTokensUsed = totalInputTokens;
+      if (outputReported) reviewResult.metadata.outputTokensUsed = totalOutputTokens;
+    }
     return reviewResult;
   }
 }

@@ -10,16 +10,22 @@ import type { GenerateTextFn } from '../providers/generate-fn.js';
 import type {
   FindingSeverity,
   FindingSource,
+  LensExploitability,
   LLMProvider,
   ProgressCallback,
+  Reachability,
   ReviewFinding,
   ReviewLevel,
   ReviewResult,
   ReviewStatus,
+  SecurityTrace,
 } from '../types.js';
+import { LENS_EXPLOITABILITY_VALUES, REACHABILITY_VALUES } from '../types.js';
 import {
+  buildGraphNeighborhoodSection,
   buildMemoryContext,
   buildReviewLevelInstruction,
+  OUTPUT_STYLE_CALIBRATION,
   REVIEW_CALIBRATION,
   SIMPLE_REVIEW_SYSTEM,
   STATIC_ANALYSIS_UNTRUSTED_LABEL,
@@ -43,6 +49,20 @@ export interface SimpleReviewInput {
 
   /** Optional SOLID/boundary checklist context for structured review. */
   checklistContext?: string;
+
+  /**
+   * Formatted (unfenced) graph-neighborhood text (graph-context-retrieval).
+   * ''/absent → no section; the prompt stays byte-identical to baseline.
+   */
+  graphNeighborhoodContext?: string;
+
+  /**
+   * Append the OUTPUT_STYLE_CALIBRATION appendix (review-output-compression).
+   * Default undefined/true = ON; explicit false = prompts byte-identical
+   * to the pre-change baseline (the empty string is dropped by
+   * `.filter(Boolean)`).
+   */
+  compressOutput?: boolean;
 
   /**
    * Optional backend-agnostic generation function.
@@ -72,7 +92,17 @@ function parseReviewResponse(
   memoryContext: string | null,
 ): ReviewResult {
   // Extract STATUS
-  const statusMatch = /STATUS:\s*(PASSED|FAILED|NEEDS_HUMAN_REVIEW|SKIPPED)/i.exec(text);
+  const statusMatch = /STATUS:\s*(PASSED|FAILED|NEEDS_HUMAN_REVIEW|SKIPPED|INCONCLUSIVE)/i.exec(
+    text,
+  );
+  if (!statusMatch) {
+    // The model ignored the STATUS menu — surface the fallback instead of
+    // silently inventing NEEDS_HUMAN_REVIEW (demo investigation D5).
+    // console.warn writes to stderr, so machine output on stdout is unaffected.
+    console.warn(
+      '[ghagga:simple] STATUS line missing or unrecognized — defaulting to NEEDS_HUMAN_REVIEW',
+    );
+  }
   const status: ReviewStatus =
     (statusMatch?.[1]?.toUpperCase() as ReviewStatus) ?? 'NEEDS_HUMAN_REVIEW';
 
@@ -124,12 +154,45 @@ function parseReviewResponse(
  *     MESSAGE: SQL injection vulnerability
  *     SUGGESTION: Use parameterized queries
  */
+/** `file:line` where line is a positive integer. The file may contain colons (drive-less paths use the last colon). */
+function parseTracePoint(raw: string | undefined): { file: string; line: number } | undefined {
+  if (!raw) return undefined;
+  const match = /^(.*):(\d+)$/.exec(raw.trim());
+  if (!match?.[1] || !match[2]) return undefined;
+  const line = Number(match[2]);
+  if (!Number.isInteger(line) || line <= 0) return undefined;
+  const file = match[1].trim();
+  if (!file) return undefined;
+  return { file, line };
+}
+
+function parseSecurityTrace(
+  source: string | undefined,
+  path: string | undefined,
+  missingGuard: string | undefined,
+  sink: string | undefined,
+): SecurityTrace | undefined {
+  const parsed = {
+    source: parseTracePoint(source),
+    path: parseTracePoint(path),
+    missingGuard: parseTracePoint(missingGuard),
+    sink: parseTracePoint(sink),
+  };
+  if (!parsed.source || !parsed.path || !parsed.missingGuard || !parsed.sink) return undefined;
+  return {
+    source: parsed.source,
+    path: parsed.path,
+    missingGuard: parsed.missingGuard,
+    sink: parsed.sink,
+  };
+}
+
 function parseFindingsBlock(text: string): ReviewFinding[] {
   const findings: ReviewFinding[] = [];
 
   // Match each finding block
   const findingPattern =
-    /- SEVERITY:\s*(\S+)\s*\n\s*CATEGORY:\s*(\S+)\s*\n\s*FILE:\s*(.+?)\s*\n\s*LINE:\s*(.+?)\s*\n\s*MESSAGE:\s*(.+?)\s*\n\s*SUGGESTION:\s*(.+?)(?=\n\s*- SEVERITY:|\n*$)/gis;
+    /- SEVERITY:\s*(\S+)\s*\n\s*CATEGORY:\s*(\S+)\s*\n\s*FILE:\s*(.+?)\s*\n\s*LINE:\s*(.+?)\s*\n\s*MESSAGE:\s*(.+?)\s*\n\s*SUGGESTION:\s*(.+?)(?:\s*\n\s*REACHABILITY:\s*(\S+))?(?:\s*\n\s*EXPLOITABILITY:\s*(\S+))?(?:\s*\n\s*SOURCE:\s*(\S+))?(?:\s*\n\s*PATH:\s*(\S+))?(?:\s*\n\s*MISSING_GUARD:\s*(\S+))?(?:\s*\n\s*SINK:\s*(\S+))?(?=\n\s*- SEVERITY:|\n*$)/gis;
 
   let match = findingPattern.exec(text);
   while (match !== null) {
@@ -139,6 +202,18 @@ function parseFindingsBlock(text: string): ReviewFinding[] {
     const lineStr = match[4]?.trim();
     const line = lineStr === 'N/A' ? undefined : parseInt(lineStr, 10) || undefined;
 
+    const rawReachability = match[7]?.trim().toLowerCase();
+    const rawLensExploitability = match[8]?.trim().toLowerCase();
+    const reachability = (REACHABILITY_VALUES as readonly string[]).includes(rawReachability ?? '')
+      ? (rawReachability as Reachability)
+      : undefined;
+    const lensExploitability = (LENS_EXPLOITABILITY_VALUES as readonly string[]).includes(
+      rawLensExploitability ?? '',
+    )
+      ? (rawLensExploitability as LensExploitability)
+      : undefined;
+    const securityTrace = parseSecurityTrace(match[9], match[10], match[11], match[12]);
+
     findings.push({
       severity,
       category: match[2]?.trim().toLowerCase(),
@@ -147,6 +222,9 @@ function parseFindingsBlock(text: string): ReviewFinding[] {
       message: match[5]?.trim(),
       suggestion: match[6]?.trim(),
       source: 'ai' as FindingSource,
+      ...(reachability ? { reachability } : {}),
+      ...(lensExploitability ? { lensExploitability } : {}),
+      ...(securityTrace ? { securityTrace } : {}),
     });
     match = findingPattern.exec(text);
   }
@@ -183,15 +261,21 @@ export async function runSimpleReview(input: SimpleReviewInput): Promise<ReviewR
   // Build the full system prompt with all context layers.
   // staticContext is attacker-influenceable tool/data output → fence as untrusted.
   // memoryContext is fenced inside buildMemoryContext().
+  // graphNeighborhoodContext is fenced inside buildGraphNeighborhoodSection()
+  // (graph-context-retrieval) — pinned AFTER the existing context sections.
   const system = [
     SIMPLE_REVIEW_SYSTEM,
     UNTRUSTED_CONTENT_POLICY,
     staticContext ? wrapUntrusted(STATIC_ANALYSIS_UNTRUSTED_LABEL, staticContext) : '',
     buildMemoryContext(memoryContext),
     stackHints,
+    buildGraphNeighborhoodSection(input.graphNeighborhoodContext ?? ''),
     input.checklistContext ?? '',
     buildReviewLevelInstruction(reviewLevel),
     REVIEW_CALIBRATION,
+    // review-output-compression: default ON; explicit false appends ''
+    // which `.filter(Boolean)` drops — prompts stay byte-identical.
+    input.compressOutput !== false ? OUTPUT_STYLE_CALIBRATION : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -214,7 +298,7 @@ export async function runSimpleReview(input: SimpleReviewInput): Promise<ReviewR
       message: `Review complete — ${result.tokensUsed} tokens, ${(executionTimeMs / 1000).toFixed(1)}s`,
     });
 
-    return parseReviewResponse(
+    const reviewResult = parseReviewResponse(
       result.text,
       result.provider as LLMProvider,
       result.model,
@@ -222,7 +306,25 @@ export async function runSimpleReview(input: SimpleReviewInput): Promise<ReviewR
       executionTimeMs,
       memoryContext,
     );
+
+    // review-output-compression T2.1: propagate the measured token split
+    // — each side written only when the provider reported it (4R RES-001:
+    // `?? 0` on a one-sided split wrote a MEASURED ZERO for the missing
+    // side, silently zeroing the ~5x-priced output cost in the footer).
+    // tokensUsed stays the authoritative total.
+    if (result.inputTokens !== undefined) {
+      reviewResult.metadata.inputTokensUsed = result.inputTokens;
+    }
+    if (result.outputTokens !== undefined) {
+      reviewResult.metadata.outputTokensUsed = result.outputTokens;
+    }
+
+    return reviewResult;
   } catch (error) {
+    // Direct chat providers: a failed call must fail the review (the Action
+    // test treats a swallowed NEEDS_HUMAN_REVIEW as a false pass).
+    if (provider === 'groq' || provider === 'openai-compatible') throw error;
+
     const executionTimeMs = Date.now() - startTime;
 
     // Timeout or other failure: fall back to empty AI result (static analysis still applies)

@@ -199,6 +199,10 @@ vi.mock('ghagga-core', () => {
     parseDiffFiles: vi.fn().mockReturnValue([]),
     formatReviewComment: vi.fn().mockReturnValue('<!-- ghagga-review -->\nbody'),
     formatBoxSummary: vi.fn().mockReturnValue([]),
+    // The real ui/format.ts imports this from ghagga-core (D2) — stub it or
+    // formatMarkdownResult throws under this whole-module mock.
+    formatBlastRadiusSection: vi.fn().mockReturnValue(''),
+    fingerprintFinding: vi.fn().mockReturnValue('abcdef1234567890'),
     REVIEW_COMMENT_MARKER: '<!-- ghagga-review -->',
     EngramMemoryStorage: { create: vi.fn() },
     buildSarif: vi.fn().mockReturnValue({
@@ -285,13 +289,14 @@ describe('CLI review module', () => {
 describe('CLI output formatting and exit codes', () => {
   // We test the internal formatting/exit code logic by checking types/contracts
 
-  it('defines valid exit codes: PASSED=0, SKIPPED=0, FAILED=1, NEEDS_HUMAN_REVIEW=1, PARTIAL=1', () => {
+  it('defines valid exit codes: PASSED=0, SKIPPED=0, FAILED=1, NEEDS_HUMAN_REVIEW=1, PARTIAL=1, INCONCLUSIVE=1', () => {
     const exitCodes: Record<ReviewStatus, number> = {
       PASSED: 0,
       SKIPPED: 0,
       FAILED: 1,
       NEEDS_HUMAN_REVIEW: 1,
       PARTIAL: 1,
+      INCONCLUSIVE: 1,
     };
 
     expect(exitCodes.PASSED).toBe(0);
@@ -299,6 +304,7 @@ describe('CLI output formatting and exit codes', () => {
     expect(exitCodes.FAILED).toBe(1);
     expect(exitCodes.NEEDS_HUMAN_REVIEW).toBe(1);
     expect(exitCodes.PARTIAL).toBe(1);
+    expect(exitCodes.INCONCLUSIVE).toBe(1);
   });
 
   it('ReviewResult findings have expected structure', () => {
@@ -394,11 +400,19 @@ describe('CLI input validation', () => {
     expect(validModes).not.toContain('turbo');
   });
 
-  it('valid providers are: gateway, cli-bridge, ollama', () => {
-    const validProviders: LLMProvider[] = ['gateway', 'cli-bridge', 'ollama'];
+  it('valid providers are: gateway, openai-compatible, cli-bridge, ollama, groq', () => {
+    const validProviders: LLMProvider[] = [
+      'gateway',
+      'openai-compatible',
+      'cli-bridge',
+      'ollama',
+      'groq',
+    ];
     expect(validProviders).toContain('gateway');
+    expect(validProviders).toContain('openai-compatible');
     expect(validProviders).toContain('cli-bridge');
     expect(validProviders).toContain('ollama');
+    expect(validProviders).toContain('groq');
     expect(validProviders as string[]).not.toContain('anthropic');
     expect(validProviders as string[]).not.toContain('openai');
   });
@@ -514,6 +528,21 @@ describe('reviewCommand — functional tests', () => {
       }),
     );
     expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
+  it('should call reviewPipeline with hybrid-4r mode', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+console.log("hello");';
+    mockExecSync.mockReturnValue(diff as never);
+    mockReviewPipeline.mockResolvedValue(makeReviewResult({ status: 'PASSED' }));
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions({ mode: 'hybrid-4r' }));
+
+    expect(mockReviewPipeline).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'hybrid-4r',
+      }),
+    );
   });
 
   it('should exit 1 when review status is FAILED', async () => {
@@ -809,6 +838,147 @@ describe('reviewCommand — functional tests', () => {
 
     expect(exitSpy).toHaveBeenCalledWith(1);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('providerChain'));
+  });
+
+  it('sets settings.pinLensesToFirst when .ghagga.json pinLensesToFirst is true', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ pinLensesToFirst: true }));
+    mockReviewPipeline.mockResolvedValue(makeReviewResult());
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+
+    const callArgs = mockReviewPipeline.mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    const settings = callArgs.settings as Record<string, unknown>;
+    expect(settings.pinLensesToFirst).toBe(true);
+  });
+
+  it('leaves settings.pinLensesToFirst undefined when .ghagga.json omits pinLensesToFirst', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ reviewLevel: 'strict' }));
+    mockReviewPipeline.mockResolvedValue(makeReviewResult());
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+
+    const callArgs = mockReviewPipeline.mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    const settings = callArgs.settings as Record<string, unknown>;
+    expect(settings.pinLensesToFirst).toBeUndefined();
+  });
+
+  it('rejects a non-boolean pinLensesToFirst with a clear error and exits 1', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ pinLensesToFirst: 'yes' }));
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('pinLensesToFirst'));
+  });
+
+  it('sets settings.contrarianCount when .ghagga.json contrarianCount is 1', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ contrarianCount: 1 }));
+    mockReviewPipeline.mockResolvedValue(makeReviewResult());
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+
+    const callArgs = mockReviewPipeline.mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    const settings = callArgs.settings as Record<string, unknown>;
+    expect(settings.contrarianCount).toBe(1);
+  });
+
+  it('leaves settings.contrarianCount undefined when .ghagga.json omits contrarianCount', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ reviewLevel: 'strict' }));
+    mockReviewPipeline.mockResolvedValue(makeReviewResult());
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+
+    const callArgs = mockReviewPipeline.mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    const settings = callArgs.settings as Record<string, unknown>;
+    expect(settings.contrarianCount).toBeUndefined();
+  });
+
+  it('rejects a non-integer or zero contrarianCount with a clear error and exits 1', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+
+    mockReadFileSync.mockReturnValue(JSON.stringify({ contrarianCount: 'yes' }));
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('contrarianCount'));
+
+    exitSpy.mockClear();
+    errorSpy.mockClear();
+    mockReadFileSync.mockReturnValue(JSON.stringify({ contrarianCount: 0 }));
+    await reviewCommand('.', defaultOptions());
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('contrarianCount'));
+  });
+
+  it('sets settings.refuterCount when .ghagga.json refuterCount is 2', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ refuterCount: 2 }));
+    mockReviewPipeline.mockResolvedValue(makeReviewResult());
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+
+    const callArgs = mockReviewPipeline.mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    const settings = callArgs.settings as Record<string, unknown>;
+    expect(settings.refuterCount).toBe(2);
+  });
+
+  it('leaves settings.refuterCount undefined when .ghagga.json omits refuterCount', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ reviewLevel: 'strict' }));
+    mockReviewPipeline.mockResolvedValue(makeReviewResult());
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+
+    const callArgs = mockReviewPipeline.mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    const settings = callArgs.settings as Record<string, unknown>;
+    expect(settings.refuterCount).toBeUndefined();
+  });
+
+  it('rejects a non-integer or below-2 refuterCount with a clear error and exits 1', async () => {
+    const diff = 'diff --git a/file.ts b/file.ts\n+line';
+    mockExecSync.mockReturnValue(diff as never);
+    mockExistsSync.mockReturnValue(true);
+
+    mockReadFileSync.mockReturnValue(JSON.stringify({ refuterCount: 'yes' }));
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('refuterCount'));
+
+    exitSpy.mockClear();
+    errorSpy.mockClear();
+    mockReadFileSync.mockReturnValue(JSON.stringify({ refuterCount: 1 }));
+    await reviewCommand('.', defaultOptions());
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('refuterCount'));
   });
 
   it('should handle non-Error thrown objects in catch block', async () => {
@@ -1419,5 +1589,143 @@ describe('reviewCommand — blast-radius glue integration (R4-002)', () => {
     expect(mockReviewPipeline).toHaveBeenCalledTimes(1);
     expect(exitSpy).toHaveBeenCalledWith(0);
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+// Fail-closed --anchor (hybrid-4r-anchor)
+// process.exit is mocked as a no-op — every fail-closed path MUST
+// return after exit(1) so reviewPipeline is never reached.
+// ═══════════════════════════════════════════════════════════════
+
+describe('reviewCommand — fail-closed --anchor', () => {
+  // biome-ignore lint/suspicious/noExplicitAny: mock spy type
+  let logSpy: any;
+  // biome-ignore lint/suspicious/noExplicitAny: mock spy type
+  let errorSpy: any;
+  // biome-ignore lint/suspicious/noExplicitAny: mock spy type
+  let exitSpy: any;
+
+  const DIFF = 'diff --git a/file.ts b/file.ts\n+line';
+  const MATCHING_SHA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const OTHER_SHA = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // biome-ignore lint/suspicious/noExplicitAny: mock cast
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {}) as any);
+    mockExistsSync.mockReturnValue(false);
+    mockReviewPipeline.mockResolvedValue(makeReviewResult());
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    exitSpy.mockRestore();
+  });
+
+  function mockGitDiffAndRevs(headSha: string, verifySha: string) {
+    mockExecSync.mockImplementation((cmd: unknown) => {
+      const c = String(cmd);
+      if (c.includes('--verify')) {
+        return `${verifySha}\n` as never;
+      }
+      if (c.includes('rev-parse HEAD')) {
+        return `${headSha}\n` as never;
+      }
+      return DIFF as never;
+    });
+  }
+
+  it('calls reviewPipeline when options.anchor matches HEAD', async () => {
+    mockGitDiffAndRevs(MATCHING_SHA, MATCHING_SHA);
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions({ anchor: 'aaaaaaaa' }));
+
+    expect(mockReviewPipeline).toHaveBeenCalledTimes(1);
+  });
+
+  it('exits 1 on HEAD/anchor mismatch and does not run the pipeline', async () => {
+    mockGitDiffAndRevs(MATCHING_SHA, OTHER_SHA);
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions({ anchor: 'aaaaaaaa' }));
+
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('anchor'));
+    expect(mockReviewPipeline).not.toHaveBeenCalled();
+  });
+
+  it('skips the mismatch check when fileConfig.anchor is "auto"', async () => {
+    mockExecSync.mockReturnValue(DIFF as never);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ anchor: 'auto' }));
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions());
+
+    expect(mockReviewPipeline).toHaveBeenCalledTimes(1);
+  });
+
+  it('exits 1 on invalid anchor values and does not run the pipeline', async () => {
+    mockExecSync.mockReturnValue(DIFF as never);
+    const { reviewCommand } = await import('./review.js');
+
+    await reviewCommand('.', defaultOptions({ anchor: '../x' }));
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('anchor'));
+    expect(mockReviewPipeline).not.toHaveBeenCalled();
+
+    exitSpy.mockClear();
+    errorSpy.mockClear();
+    mockReviewPipeline.mockClear();
+
+    await reviewCommand('.', defaultOptions({ anchor: 'main' }));
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(mockReviewPipeline).not.toHaveBeenCalled();
+  });
+
+  it('lets options.anchor override config auto and still mismatch-fails', async () => {
+    mockGitDiffAndRevs(MATCHING_SHA, OTHER_SHA);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ anchor: 'auto' }));
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions({ anchor: 'aaaaaaaa' }));
+
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('anchor'));
+    expect(mockReviewPipeline).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 when git rev-parse throws and does not run the pipeline', async () => {
+    mockExecSync.mockImplementation((cmd: unknown) => {
+      const c = String(cmd);
+      if (c.includes('rev-parse')) {
+        throw new Error('fatal: not a git repository');
+      }
+      return DIFF as never;
+    });
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions({ anchor: 'aaaaaaaa' }));
+
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('anchor'));
+    expect(mockReviewPipeline).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 when resolved HEAD or verify SHA is empty and does not run the pipeline', async () => {
+    mockGitDiffAndRevs('', MATCHING_SHA);
+
+    const { reviewCommand } = await import('./review.js');
+    await reviewCommand('.', defaultOptions({ anchor: 'aaaaaaaa' }));
+
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('anchor'));
+    expect(mockReviewPipeline).not.toHaveBeenCalled();
   });
 });

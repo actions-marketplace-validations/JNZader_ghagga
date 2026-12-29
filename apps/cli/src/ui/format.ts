@@ -6,6 +6,7 @@
  */
 
 import type { ReviewFinding, ReviewResult } from 'ghagga-core';
+import { fingerprintFinding, formatBlastRadiusSection } from 'ghagga-core';
 import { SEVERITY_EMOJI, SOURCE_LABELS, STATUS_EMOJI } from './theme.js';
 
 // ─── Table & Value Formatting ───────────────────────────────────
@@ -107,6 +108,15 @@ export function formatMarkdownResult(result: ReviewResult): string {
   lines.push(result.summary);
   lines.push('');
 
+  // Blast Radius — same position and gate as core's formatReviewComment
+  // (format.ts: Summary → Blast Radius → Findings). Data-presence gated:
+  // no diagram in the metadata adds zero bytes, so the output stays
+  // byte-identical to the pre-section renderer.
+  const blastRadiusSection = formatBlastRadiusSection(result.metadata.blastRadius?.diagram);
+  if (blastRadiusSection) {
+    lines.push(blastRadiusSection);
+  }
+
   // Findings grouped by source
   if (result.findings.length > 0) {
     lines.push(`## Findings (${result.findings.length})`);
@@ -135,7 +145,10 @@ export function formatMarkdownResult(result: ReviewResult): string {
         const emoji = SEVERITY_EMOJI[finding.severity] ?? '';
         const location = finding.line ? `${finding.file}:${finding.line}` : finding.file;
 
-        lines.push(`${emoji} [${finding.severity.toUpperCase()}] ${finding.category}`);
+        const hash = fingerprintFinding(finding).slice(0, 12);
+        lines.push(
+          `${emoji} [${finding.severity.toUpperCase()}] ${finding.category} \`id:${hash}\``,
+        );
         lines.push(`   ${location}`);
         lines.push(`   ${finding.message}`);
 
@@ -221,7 +234,8 @@ export function formatBoxSummary(result: ReviewResult): string[] {
 export function formatSeverityLine(finding: ReviewFinding): string {
   const emoji = SEVERITY_EMOJI[finding.severity] ?? '';
   const location = finding.line ? `${finding.file}:${finding.line}` : finding.file;
-  return `${emoji} [${finding.severity.toUpperCase()}] ${finding.category} — ${location}: ${finding.message}`;
+  const hash = fingerprintFinding(finding).slice(0, 12);
+  return `${emoji} [${finding.severity.toUpperCase()}] ${finding.category} — ${location}: ${finding.message} \`id:${hash}\``;
 }
 
 /**

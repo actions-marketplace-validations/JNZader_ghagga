@@ -39,6 +39,7 @@ import {
   sanitizeLabel,
   wrapUntrustedDescription,
   wrapUntrustedReproEvidence,
+  wrapUntrustedSourceCode,
 } from './prompts.js';
 
 // ─── Types ──────────────────────────────────────────────────────
@@ -97,6 +98,16 @@ export interface IssueTriageInput {
    * succeeded, no error"), not omitted.
    */
   reproductionEvidence?: string | null;
+  /**
+   * Repository source the issue references, fetched for the model to VERIFY the
+   * claim against (the CLI locates it from a checkout; the server fetches it
+   * remotely). Its own OPTIONAL fenced input via `wrapUntrustedSourceCode`
+   * (<SOURCE_CODE>) — semantically distinct from `memoryContext` (dedup context,
+   * framed "do not flag from this") and `reproductionEvidence` (live-app output).
+   * Attacker-influenceable (a reporter may control the branch it was read from) —
+   * absent/null preserves existing behavior exactly (no fence emitted).
+   */
+  sourceCode?: string | null;
   /** Provider id — carried for progress/metadata (caller resolves the backend). */
   provider: LLMProvider;
   /** Model id — carried for progress/metadata. */
@@ -252,6 +263,32 @@ function parseSources(text: string): IssueTriageSource[] {
   return sources;
 }
 
+/**
+ * Actionable classifications assert something concrete (a defect / a wanted
+ * change) and therefore must be BACKED by at least one cited source. `question`
+ * asserts nothing — it asks a human for info — so it needs no citation.
+ */
+const ACTIONABLE_CLASSIFICATIONS: readonly IssueClassification[] = ['bug', 'feature'];
+
+/**
+ * Whether the draft cites ANY source. This is deliberately a PRESENCE check, not
+ * an evidence check, and its scope is narrow ON PURPOSE:
+ *   - The prompt (`prompts.ts`) accepts a citation as EITHER a memory-observation
+ *     id OR an excerpt from the issue itself. An issue excerpt has no natural
+ *     `ref`, so requiring a non-empty `ref` would wrongly flag a legitimately
+ *     cited first-report bug (the highest-value triage case) as unfounded.
+ *   - At this seam there is no evidence corpus to VALIDATE that a cited ref
+ *     resolves, so a model that fabricates a source line still passes. This gate
+ *     therefore only catches the clear failure — a confident verdict that cites
+ *     literally NOTHING — not a dishonest one. That is the honest limit of what a
+ *     presence check can promise.
+ * `parseSources` already drops blank/title-less lines, so a non-empty array
+ * means at least one real source line was emitted.
+ */
+function hasCitation(sources: readonly IssueTriageSource[]): boolean {
+  return sources.length > 0;
+}
+
 // ─── Prompt Assembly ────────────────────────────────────────────
 
 /**
@@ -285,11 +322,17 @@ function buildIssuePrompt(input: IssueTriageInput): string {
     ? wrapUntrustedReproEvidence(input.reproductionEvidence)
     : '';
 
+  // Repository source the issue references — its OWN untrusted fence, so the
+  // model is told to VERIFY the claim against it (not discount it, as the memory
+  // channel's framing does).
+  const sourceBlock = input.sourceCode ? wrapUntrustedSourceCode(input.sourceCode) : '';
+
   return [
     'Analyze the following GitHub issue and produce a triage draft per your instructions.',
     labelLine,
     wrapUntrustedDescription(untrustedIssue),
     reproBlock,
+    sourceBlock,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -339,15 +382,37 @@ export async function runIssueTriage(input: IssueTriageInput): Promise<IssueTria
   });
 
   const report = extractBlock(text, 'REPORT') || text.trim();
+  const classification = parseClassification(text);
+  const sources = parseSources(text);
 
-  return {
-    classification: parseClassification(text),
+  const result: IssueTriageResult = {
+    classification,
     rootCauseHypotheses: parseHypotheses(text),
     plan: extractBlock(text, 'PLAN'),
     filesToTouch: parseFilesToTouch(text),
-    sources: parseSources(text),
+    sources,
     report,
     confidence: parseConfidence(text),
     tokensUsed,
   };
+
+  // Fail-closed citation gate (in the spirit of ERE's UNCITED_OUTCOME). A model
+  // committing to an actionable `bug`/`feature` while citing NOTHING is an
+  // unfounded verdict. We WITHHOLD confidence (DEFAULT_CONFIDENCE = 0) so the
+  // Phase-4 threshold routes the draft to the hold-for-human channel
+  // (NEEDS_INFO), and note it transparently in the human-facing report. We do
+  // NOT rewrite the classification: the hold is carried entirely by the zeroed
+  // confidence, and keeping the model's guess preserves the dedup/telemetry
+  // signal instead of overwriting a `bug` with `question`. This only reshapes
+  // the draft — it never posts.
+  if (ACTIONABLE_CLASSIFICATIONS.includes(classification) && !hasCitation(sources)) {
+    emit({
+      step: 'issue-triage-uncited',
+      message: `Confidence withheld: ${classification} classified with no cited source.`,
+    });
+    result.confidence = DEFAULT_CONFIDENCE;
+    result.report = `${report}\n\n> ⚠️ Confidence withheld: the model classified this as \`${classification}\` without citing any source. Treat as needs-human.`;
+  }
+
+  return result;
 }

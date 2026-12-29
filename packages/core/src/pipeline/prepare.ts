@@ -20,10 +20,11 @@
 
 import { buildStackHints } from '../agents/prompts.js';
 import { detectFlood } from '../flood/index.js';
-import type { LLMProvider, ReviewInput, ReviewResult, ToolResult } from '../types.js';
+import type { ReviewInput, ReviewResult, ToolResult } from '../types.js';
 import { filterDiffFiles, parseDiffFiles, truncateDiff } from '../utils/diff.js';
-import { detectStacks } from '../utils/stack-detect.js';
+import { detectStacks, refineStacksFromText } from '../utils/stack-detect.js';
 import { calculateTokenBudget } from '../utils/token-budget.js';
+import { appendSummaryNote, distIgnoreSummaryNote } from './dist-ignore-note.js';
 import { applyBlastRadius, buildCallChainContext } from './prepare-graph.js';
 import { resolveAiEnabled, resolvePrimaryModel } from './providers.js';
 import { createSkippedResult } from './results.js';
@@ -108,16 +109,38 @@ function validateInput(input: ReviewInput): void {
     return;
   }
 
-  // Single provider mode — must be one of the 3 supported providers
-  if (input.provider) {
-    const supported: LLMProvider[] = ['gateway', 'cli-bridge', 'ollama'];
-    if (!supported.includes(input.provider)) {
-      throw new Error(
-        `Provider '${input.provider}' is no longer supported directly. ` +
-          `Set provider: 'gateway' and configure credentials in mcp-llm-bridge. ` +
-          `See docs/configuration.md#gateway-mode-mcp-llm-bridge`,
-      );
+  // Groq is a deprecated alias: fixed base URL, key + model required.
+  if (input.provider === 'groq') {
+    if (!input.apiKey) {
+      throw new Error('Review input must include an API key');
     }
+    if (!input.model) {
+      throw new Error('Review input must specify a model');
+    }
+    return;
+  }
+
+  // Any OpenAI-compatible chat API: base URL, key, and model are all required.
+  if (input.provider === 'openai-compatible') {
+    if (!input.apiKey) {
+      throw new Error('Review input must include an API key');
+    }
+    if (!input.model) {
+      throw new Error('Review input must specify a model');
+    }
+    if (!input.openaiCompatibleBaseUrl) {
+      throw new Error('openai-compatible provider requires a base URL');
+    }
+    return;
+  }
+
+  // Single provider mode — anything left is a legacy name.
+  if (input.provider) {
+    throw new Error(
+      `Provider '${input.provider}' is no longer supported directly. ` +
+        `Set provider: 'gateway' and configure credentials in mcp-llm-bridge. ` +
+        `See docs/configuration.md#gateway-mode-mcp-llm-bridge`,
+    );
   }
 
   if (!input.apiKey && input.provider !== 'cli-bridge' && input.provider !== 'ollama') {
@@ -217,7 +240,14 @@ export async function prepare(input: ReviewInput): Promise<PrepareOutcome> {
 
   // If all files were filtered out, skip the review
   if (filteredFiles.length === 0) {
-    return { kind: 'early', result: createSkippedResult(input, startTime) };
+    const skipped = createSkippedResult(input, startTime);
+    const distNote = distIgnoreSummaryNote(input.diff, input.settings.ignorePatterns);
+    return {
+      kind: 'early',
+      result: distNote
+        ? { ...skipped, summary: appendSummaryNote(skipped.summary, distNote) }
+        : skipped,
+    };
   }
 
   // Reconstruct filtered diff and get file list
@@ -237,6 +267,43 @@ export async function prepare(input: ReviewInput): Promise<PrepareOutcome> {
   filteredDiff = blast.filteredDiff;
   const blastRadiusMetadata = blast.blastRadiusMetadata;
 
+  // ── Step 2.5b: Graph-context load (optional) ──────────────
+  // The gather-phase graph-context step consumes the graph loaded here in
+  // prepare and NEVER calls the loader itself (same single-load rule as
+  // step 2.6, see BlastRadiusOutcome.graph). Auto mode (setting undefined)
+  // reuses whatever blast-radius loaded — it never triggers a load, so a
+  // no-graph review stays byte-identical to the pre-feature behavior.
+  // Only an EXPLICIT enableGraphContext: true with blast-radius NOT having
+  // attempted a load itself (disabled, or no loader) performs its own
+  // (single) load — a loader that already returned null (oversize/malformed
+  // — deterministic for the run) or threw is NEVER retried: a retry would
+  // only duplicate the loader's warnings and I/O (FilesystemGraphLoader
+  // has no cache) and cannot change the outcome.
+  const blastAttemptedGraphLoad = Boolean(input.settings.enableBlastRadius) && !!input.graphLoader;
+  let loadedGraph = blast.graph;
+  let loadedGraphMetadata = blast.graphMetadata;
+  if (
+    input.settings.enableGraphContext === true &&
+    !loadedGraph &&
+    input.graphLoader &&
+    !blastAttemptedGraphLoad
+  ) {
+    try {
+      const graph = await input.graphLoader.load();
+      if (graph) {
+        loadedGraph = graph;
+        loadedGraphMetadata = (await input.graphLoader.loadMetadata()) ?? null;
+      }
+    } catch (error) {
+      // Fail closed — no neighborhood context, never a failed review
+      // (spec: "Fail-closed when the graph is missing").
+      console.warn(
+        '[ghagga] Graph-context load failed (degrading gracefully):',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
   // ── Step 2.6: Call-chain + reverse-deps (optional, runs when blast-radius enabled) ──
   const callChainContext = await buildCallChainContext({
     input,
@@ -250,7 +317,10 @@ export async function prepare(input: ReviewInput): Promise<PrepareOutcome> {
   });
 
   // ── Step 3: Detect tech stacks ─────────────────────────────
-  const stacks = detectStacks(fileList);
+  const stacks = refineStacksFromText(
+    detectStacks(fileList),
+    `${fileList.join('\n')}\n${filteredDiff}`,
+  );
   const stackHints = buildStackHints(stacks);
   emit({
     step: 'detect-stacks',
@@ -285,6 +355,8 @@ export async function prepare(input: ReviewInput): Promise<PrepareOutcome> {
     filteredFiles,
     filteredDiff,
     blastRadiusMetadata,
+    loadedGraph,
+    loadedGraphMetadata,
     callChainContext,
     stacks,
     stackHints,
@@ -299,9 +371,12 @@ export async function prepare(input: ReviewInput): Promise<PrepareOutcome> {
     staticContext: '',
     memoryContext: null,
     codeIntelContext: '',
+    graphNeighborhoodContext: '',
     checklistContext: '',
     resolvedChecklist: null,
+    untestedHunks: { hunks: [], files: [], testFilesChanged: [] },
     negativeExamplesPrompt: '',
+    negativePatternsPrompt: '',
     selfImproveRulesPrompt: '',
     // Resolved by the execute phase (placeholders until then):
     activeProvider: '',

@@ -11,21 +11,25 @@ export type { EmbeddingProvider, EmbeddingProviderFactory } from './embed.js';
 
 // ─── Review Input ───────────────────────────────────────────────
 
-export type ReviewMode = 'simple' | 'workflow' | 'consensus' | 'diagnostic' | 'fan-out';
+export type ReviewMode =
+  'simple' | 'workflow' | 'consensus' | 'diagnostic' | 'fan-out' | 'hybrid-4r';
 
 /**
  * Supported LLM provider modes.
  * - gateway: delegates to mcp-llm-bridge (recommended for server/action)
  * - cli-bridge: calls local CLIs directly (Claude, OpenCode, Gemini, Copilot) — CLI only
  * - ollama: calls local Ollama instance directly (no subprocess, OpenAI-compatible)
+ * - openai-compatible: any OpenAI-compatible chat API (base URL + API key + model)
+ * - groq: deprecated alias of openai-compatible pinned to https://api.groq.com/openai/v1
  *
  * Migration: 'anthropic', 'openai', 'google', etc. → set provider: 'gateway' and
- * configure credentials in mcp-llm-bridge vault.
+ * configure credentials in mcp-llm-bridge vault. 'groq' still works; prefer
+ * 'openai-compatible' with the Groq base URL.
  */
-export type LLMProvider = 'gateway' | 'cli-bridge' | 'ollama';
+export type LLMProvider = 'gateway' | 'cli-bridge' | 'ollama' | 'openai-compatible' | 'groq';
 
 /** Providers available in the SaaS dashboard */
-export type SaaSProvider = 'gateway' | 'cli-bridge' | 'ollama';
+export type SaaSProvider = 'gateway' | 'cli-bridge' | 'ollama' | 'openai-compatible';
 
 export type ReviewLevel = 'soft' | 'normal' | 'strict';
 
@@ -51,6 +55,12 @@ export interface ProviderChainEntry {
 
   /** Gateway base URL. Only meaningful when provider === 'gateway'. */
   gatewayUrl?: string;
+
+  /**
+   * OpenAI-compatible API root (for example `https://api.groq.com/openai/v1`).
+   * Only meaningful when provider === 'openai-compatible'.
+   */
+  baseUrl?: string;
 
   /**
    * Bridge-side provider id to route to (e.g. 'codex-cli', 'cli-claude').
@@ -127,6 +137,12 @@ export interface ReviewInput {
    * Only meaningful when provider === 'ollama'. Defaults to 'http://localhost:11434/v1'.
    */
   ollamaBaseURL?: string;
+
+  /**
+   * Base URL for provider `openai-compatible` when no chain entry supplies one.
+   * Ignored by the `groq` alias, which always uses the Groq API root.
+   */
+  openaiCompatibleBaseUrl?: string;
 
   /**
    * Optional progress callback for verbose/debug output.
@@ -222,6 +238,14 @@ export interface ReviewSettings {
 
   /** Enable blast-radius analysis using dependency graph. Default: false. */
   enableBlastRadius?: boolean;
+  /**
+   * Append the OUTPUT_STYLE_CALIBRATION appendix to every prose review
+   * voice (review-output-compression). Default: undefined/true = ON;
+   * explicit `false` removes the block and every prompt becomes
+   * byte-identical to the pre-change baseline. Refuter and contrarian
+   * voices are excluded in both states.
+   */
+  compressOutput?: boolean;
   /** Max files in blast-radius before falling back to full diff. Default: 50. */
   maxBlastRadiusFiles?: number;
   /** Max traversal depth for dependency graph. Default: 3. */
@@ -251,6 +275,21 @@ export interface ReviewSettings {
   lenses?: string[];
   /** Path to directory containing custom lens JSON definitions. Default: .ghagga/lenses/ */
   lensDir?: string;
+  /**
+   * When true, fan-out pins every lens to generateFns[0].
+   * Default/omit keeps round-robin assignment across generateFns.
+   */
+  pinLensesToFirst?: boolean;
+  /**
+   * Opt-in unlensed whole-diff contrarian voices in fan-out.
+   * When set, must be an integer >= 1. Requires pinLensesToFirst.
+   */
+  contrarianCount?: number;
+  /**
+   * Opt-in batched 2-of-K refuters over critical fan-out findings.
+   * When set, must be an integer >= 2. Requires pinLensesToFirst.
+   */
+  refuterCount?: number;
 
   /** Enable bidirectional code-doc validation. Default: false. */
   enableDocValidation?: boolean;
@@ -261,6 +300,20 @@ export interface ReviewSettings {
   codeIntelTimeout?: number;
   /** Max tokens for code intelligence context. Default: 1500. */
   codeIntelMaxTokens?: number;
+  /**
+   * Enable the graph-neighborhood context step (graph-context-retrieval).
+   * Default: undefined = auto-ON when a graph is loaded (the blast-radius
+   * step's loaded graph, or an explicit `true` triggers its own load).
+   * `false` disables the step entirely — prompts and metadata stay
+   * byte-identical to the pre-feature behavior.
+   */
+  enableGraphContext?: boolean;
+  /**
+   * Max tokens for the graph-neighborhood context sidecar. Default: 1200
+   * (DEFAULT_GRAPH_CONTEXT_MAX_TOKENS). The budget is dedicated — it is
+   * never carved from the 70/30 diff/context split.
+   */
+  graphContextMaxTokens?: number;
   /** Max concurrent LLM calls in workflow/consensus modes. Default: 2. */
   reviewConcurrency?: number;
   /** Delay in ms between sequential LLM call batches. Default: 0. */
@@ -272,6 +325,19 @@ export interface ReviewSettings {
    * Default: undefined (feature disabled).
    */
   selfImprovePath?: string;
+
+  /**
+   * Search remaining diff hunks for sibling instances of a confirmed
+   * high/critical security finding. Default: undefined/true = ON.
+   * Explicit `false` skips the scan.
+   */
+  enableSecurityVariantSearch?: boolean;
+
+  /**
+   * Maximum sibling variants appended after a confirmed security finding.
+   * Default: 8. Values below 0 are treated as 0 (scan disabled).
+   */
+  maxSecurityVariants?: number;
 }
 
 export interface ReviewContext {
@@ -318,7 +384,8 @@ export interface Hypothesis {
 
 // ─── Review Output ──────────────────────────────────────────────
 
-export type ReviewStatus = 'PASSED' | 'FAILED' | 'NEEDS_HUMAN_REVIEW' | 'SKIPPED' | 'PARTIAL';
+export type ReviewStatus =
+  'PASSED' | 'FAILED' | 'NEEDS_HUMAN_REVIEW' | 'SKIPPED' | 'PARTIAL' | 'INCONCLUSIVE';
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 export type FindingSource = 'ai' | 'semgrep' | 'trivy' | 'cpd' | (string & {});
 
@@ -391,6 +458,25 @@ export interface ReviewResult {
   semanticDiff?: import('./semantic-diff/index.js').SemanticDiff;
 
   /**
+   * Production hunks with no corresponding test-file changes in the PR.
+   * Computed deterministically from the filtered diff. Absent when the
+   * scan found nothing (or the pipeline never reached enrich).
+   *
+   * Consumed by `formatReviewComment` for the PR summary section.
+   */
+  untestedHunks?: import('./diff/untested-hunks.js').UntestedHunkReport;
+
+  /**
+   * Per-class security coverage over the vulnerability taxonomy.
+   * Attached in finalize when at least one class applied to the diff, a
+   * typed security lens ran, or a typed finding was produced. Absent on
+   * trivial reviews so comments stay unchanged.
+   *
+   * Consumed by `formatReviewComment` for the security-coverage section.
+   */
+  securityCoverage?: import('./security/security-coverage.js').SecurityCoverageReport;
+
+  /**
    * Pipeline steps that failed but were gracefully degraded. Present whenever
    * at least one TRACKED step degraded, REGARDLESS of status — a FAILED or
    * NEEDS_HUMAN_REVIEW review with degraded steps carries it too (only a
@@ -424,12 +510,74 @@ export interface ReviewResult {
   coverageComplete?: boolean;
 }
 
+export interface SecurityTracePoint {
+  file: string;
+  line: number;
+}
+
+export interface SecurityTrace {
+  source: SecurityTracePoint;
+  path: SecurityTracePoint;
+  missingGuard: SecurityTracePoint;
+  sink: SecurityTracePoint;
+}
+
+export const REACHABILITY_VALUES = ['external', 'internal', 'unreachable'] as const;
+export type Reachability = (typeof REACHABILITY_VALUES)[number];
+
+export const LENS_EXPLOITABILITY_VALUES = [
+  'trivial',
+  'moderate',
+  'difficult',
+  'theoretical',
+] as const;
+export type LensExploitability = (typeof LENS_EXPLOITABILITY_VALUES)[number];
+
+/**
+ * Typed vulnerability classes used by security lenses and static-tool mapping.
+ * Findings keep `category: 'security'` (or the tool's existing category) for
+ * backward compatibility; this field carries the finer taxonomy.
+ */
+export const VULNERABILITY_TYPES = [
+  'authz',
+  'injection',
+  'csrf',
+  'race',
+  'upload',
+  'jwt',
+  'ssrf',
+  'secrets',
+  'supply-chain',
+  'ci',
+  'logic',
+  'llm',
+] as const;
+export type VulnerabilityType = (typeof VULNERABILITY_TYPES)[number];
+
+export const FINDING_LEDGER_STATUS = {
+  open: 'open',
+  fixed: 'fixed',
+  verified: 'verified',
+  refuted: 'refuted',
+  'wont-fix': 'wont-fix',
+  info: 'info',
+} as const;
+export type FindingLedgerStatus =
+  (typeof FINDING_LEDGER_STATUS)[keyof typeof FINDING_LEDGER_STATUS];
+
 export interface ReviewFinding {
   /** Severity level */
   severity: FindingSeverity;
 
   /** Category (e.g., "security", "performance", "style", "bug") */
   category: string;
+
+  /**
+   * Fine-grained vulnerability class when the finding is a security issue.
+   * Optional so existing findings and non-security categories stay valid.
+   * Consumers that key off `category: 'security'` continue to work.
+   */
+  vulnerabilityType?: VulnerabilityType;
 
   /** File path relative to repo root */
   file: string;
@@ -439,6 +587,21 @@ export interface ReviewFinding {
 
   /** Description of the finding */
   message: string;
+
+  /** Per-lens ledger id (e.g. "security-001"). Optional for existing findings. */
+  id?: string;
+
+  /** Lens name that produced this finding (usually category). */
+  lens?: string;
+
+  /** Location as file:line when line is a number, otherwise file. */
+  location?: string;
+
+  /** First-class ledger status. Optional so existing findings stay valid. */
+  ledgerStatus?: FindingLedgerStatus;
+
+  /** Evidence text for the ledger (typically the finding message). */
+  evidence?: string;
 
   /** Suggested fix or improvement */
   suggestion?: string;
@@ -458,6 +621,34 @@ export interface ReviewFinding {
   /** Reason for AI filtering (present when aiFiltered === true). */
   filterReason?: string;
 
+  /**
+   * Located trace for a security finding. All four points are required
+   * before a security finding is published as open.
+   */
+  securityTrace?: SecurityTrace;
+
+  /**
+   * Checklist reason a refuter gave for removing this finding from the
+   * open set. Shown in the review comment.
+   */
+  refuteReason?: string;
+
+  /**
+   * Security-lens reachability of the issue.
+   * `external` crosses a trust boundary, `internal` needs an already-trusted
+   * caller, `unreachable` has no plausible caller. Absent when the lens
+   * did not classify it.
+   */
+  reachability?: Reachability;
+
+  /**
+   * Security-lens exploitability: how hard the issue is to exercise.
+   * Distinct from the Trivy CVE {@link exploitability} label. The review
+   * comment shows this value in the Exploitability column when it is set,
+   * and otherwise falls back to the Trivy label.
+   */
+  lensExploitability?: LensExploitability;
+
   /** Exploitability label for CVE findings (present when exploitability analysis runs). */
   exploitability?: import('./exploitability/types.js').ExploitabilityLabel;
 
@@ -469,6 +660,33 @@ export interface ReviewFinding {
 
   /** Detailed usage analysis (present when usage analysis runs). */
   usageDetail?: import('./exploitability/types.js').UsageDetail;
+}
+
+/**
+ * Graph-neighborhood context step results (graph-context-retrieval).
+ * Mirrors the CORE-INTEL-003 visibility pattern: `skippedReason` explains
+ * an engaged-but-empty outcome; `freshness` names the staleness ladder
+ * tier the rendered context used. Absent from the metadata entirely when
+ * the step was disabled or no graph was loaded (the normal, non-error
+ * state — see ReviewMetadata.graphContextMetadata).
+ */
+export interface GraphContextMetadata {
+  /** Why the step produced no context despite being engaged. */
+  skippedReason?: 'no-graph' | 'stale-graph';
+  /** Neighborhood entries rendered into the context (post-budget). */
+  filesCovered: number;
+  /** Entries dropped by the token budget (the overflow ladder row). */
+  truncatedFiles: number;
+  /** Staleness tier of the rendered content (absent when skipped). */
+  freshness?: 'exact' | 'file-level';
+  /**
+   * Ranking mode that ordered the rendered entries (context-hybrid-ranking).
+   * Present ONLY on the rendered path — absent ≙ the ranker did not run
+   * (step disabled, no graph, or stale beyond tolerance; skip-path metadata
+   * stays byte-identical to the pre-ranking shape). `'hybrid'` is reserved
+   * for Phase 2 and is not a current value.
+   */
+  rankingMode?: 'lexical';
 }
 
 export interface ReviewMetadata {
@@ -484,6 +702,16 @@ export interface ReviewMetadata {
   /** Total tokens consumed */
   tokensUsed: number;
 
+  /**
+   * Measured prompt-side token total (graph-context-retrieval T5.2),
+   * summed across every voice alongside `tokensUsed`. Absent when no
+   * provider reported a split (gateway, usage-less CLI adapters) —
+   * `tokensUsed` stays the authoritative total either way.
+   */
+  inputTokensUsed?: number;
+  /** Measured completion-side token total — absent when unmeasured. */
+  outputTokensUsed?: number;
+
   /** Total execution time in milliseconds */
   executionTimeMs: number;
 
@@ -495,6 +723,15 @@ export interface ReviewMetadata {
 
   /** Blast-radius analysis results (present when enableBlastRadius is true). */
   blastRadius?: import('./graph/schema.js').BlastRadiusMetadata;
+
+  /**
+   * Graph-neighborhood context results (graph-context-retrieval). Present
+   * only when the step was materially engaged: a graph was loaded and the
+   * setting was not disabled. Absence is the normal no-graph/disabled
+   * state — deliberately indistinguishable from the pre-feature behavior
+   * (spec: "same result shape as before this change").
+   */
+  graphContextMetadata?: GraphContextMetadata;
 
   /** Total additions across all diff files. */
   totalAdditions?: number;
@@ -607,13 +844,7 @@ export const DEFAULT_DECAY_CONFIG: DecayConfig = {
 // ─── Memory Types ───────────────────────────────────────────────
 
 export type ObservationType =
-  | 'decision'
-  | 'pattern'
-  | 'bugfix'
-  | 'learning'
-  | 'architecture'
-  | 'config'
-  | 'discovery';
+  'decision' | 'pattern' | 'bugfix' | 'learning' | 'architecture' | 'config' | 'discovery';
 
 export interface MemoryObservation {
   /** Observation type */
@@ -944,6 +1175,7 @@ export const DEFAULT_SETTINGS: ReviewSettings = {
     'Cargo.lock',
     'poetry.lock',
     'go.sum',
+    '**/dist/**',
   ],
   reviewLevel: 'normal',
   enabledTools: [],
@@ -954,4 +1186,9 @@ export const DEFAULT_MODELS: Record<LLMProvider, string> = {
   gateway: 'auto',
   'cli-bridge': 'auto',
   ollama: 'llama3',
+  // Fallback only. Callers should pass an explicit model; there is no
+  // universal id across OpenAI-compatible servers.
+  'openai-compatible': 'gpt-4o-mini',
+  // Production Groq model. llama-3.3-70b-versatile shut down 2026-08-16.
+  groq: 'openai/gpt-oss-120b',
 };
